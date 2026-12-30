@@ -48,3 +48,12 @@ jobs:
           cargo run --quiet --locked --example release -- manifest "v$VER" > loki-plugin.json
           cargo run --quiet --locked --example release -- check loki-plugin.json
           cat loki-plugin.json
+      - name: 编译 release（供实机自测下载）
+        if: matrix.platform == 'linux-x64'
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'linux-x64'
+        with:
+          name: loki-cua-linux-x64-${{ github.sha }}
+          path: target/release/loki-cua
+          retention-days: 7
