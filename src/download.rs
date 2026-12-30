@@ -165,4 +165,86 @@ mod tests {
         }
         assert_eq!(sha256_file(&tgz).unwrap().len(), 64);
     }
+
+    /// 起一个只回固定内容的本地 HTTP 服务，返回地址。
+    pub(crate) fn serve_bytes(body: Vec<u8>) -> String {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let mut s = s;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(&body);
+            }
+        });
+        format!("http://{addr}/driver.tar.gz")
+    }
+
+    #[test]
+    fn sha_mismatch_rejected_and_nothing_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"tampered content".to_vec();
+        let url = serve_bytes(body.clone());
+        let dest = dir.path().join("driver.tar.gz");
+        let agent = agent(&Effective::Direct).unwrap();
+        let expect = "c23fe4e4".to_string() + &"0".repeat(56);
+        let err = download_verified(&agent, &url, &expect, &dest, |_, _| {}).unwrap_err();
+        assert!(err.contains("SHA-256 不一致"), "{err}");
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // 内容对得上时才落盘
+        let good = hex::encode(Sha256::digest(&body));
+        download_verified(&agent, &url, &good, &dest, |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!dest.with_extension("part").exists());
+    }
+
+    #[test]
+    fn tar_path_traversal_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let tgz = dir.path().join("evil.tar.gz");
+        {
+            let f = std::fs::File::create(&tgz).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut b = tar::Builder::new(gz);
+            let data = b"pwned";
+            let mut h = tar::Header::new_gnu();
+            // 直接写条目名，绕过 tar 库自己的 `..` 检查，模拟恶意压缩包
+            h.as_gnu_mut().unwrap().name[..4].copy_from_slice(b"../x");
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append(&h, &data[..]).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let out = dir.path().join("out");
+        let err = extract_tar_gz(&tgz, &out).unwrap_err();
+        assert!(
+            err.contains("不安全的路径") || err.contains("解压失败"),
+            "{err}"
+        );
+        assert!(!dir.path().join("x").exists());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}"); // 只有 evil.tar.gz 和 out
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
 }

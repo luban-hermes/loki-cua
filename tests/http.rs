@@ -38,6 +38,8 @@ struct Opts {
     has_desktop: bool,
     queue_timeout: Duration,
     bind: &'static str,
+    /// 给了就走真实的下载流程（不用假驱动），代理设成不用
+    spec: Option<loki_cua::driver::DriverSpec>,
 }
 
 impl Default for Opts {
@@ -46,6 +48,7 @@ impl Default for Opts {
             has_desktop: true,
             queue_timeout: Duration::from_secs(120),
             bind: "127.0.0.1:0",
+            spec: None,
         }
     }
 }
@@ -56,15 +59,23 @@ async fn start(o: Opts) -> Srv {
     paths.ensure().unwrap();
     let mut cfg = Config::default();
     let (_, token) = ensure_default_token(&mut cfg).unwrap();
+    if o.spec.is_some() {
+        cfg.proxy.mode = loki_cua::config::ProxyMode::None;
+    }
     cfg.save(&paths.config()).unwrap();
     let dopts = DriverOptions {
         queue_timeout: o.queue_timeout,
         call_timeout: Duration::from_secs(30),
         init_timeout: Duration::from_secs(10),
         has_desktop: o.has_desktop,
-        override_cmd: Some((mock_bin(), vec![])),
+        override_cmd: if o.spec.is_some() {
+            None
+        } else {
+            Some((mock_bin(), vec![]))
+        },
     };
-    let driver = DriverManager::new(None, paths.drivers_dir(), dopts, cfg.proxy.clone());
+    let real_download = o.spec.is_some();
+    let driver = DriverManager::new(o.spec, paths.drivers_dir(), dopts, cfg.proxy.clone());
     let listener = tokio::net::TcpListener::bind(o.bind).await.unwrap();
     let opts = ServeOptions {
         paths,
@@ -82,7 +93,7 @@ async fn start(o: Opts) -> Srv {
         done,
         _dir: dir,
     };
-    if o.has_desktop {
+    if o.has_desktop && !real_download {
         s.wait_driver("ready").await;
     }
     s
@@ -1158,5 +1169,73 @@ async fn audit_lines_are_bounded() {
     let list = s.api("GET", "/audit", None).await;
     assert_eq!(list.status, 200);
     assert_eq!(list.json()["items"].as_array().unwrap().len(), 6);
+    s.stop().await;
+}
+
+/// 本地小 HTTP 服务：每个请求都回同一份内容。返回下载地址。
+fn serve_bytes(body: Vec<u8>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut s = s;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(&body);
+        }
+    });
+    format!("http://{addr}/agent-desktop-linux-x64.tar.gz")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tampered_download_is_rejected() {
+    let url = serve_bytes(b"not the real driver".to_vec());
+    let spec = loki_cua::driver::DriverSpec {
+        driver: "agent-desktop".into(),
+        repo: String::new(),
+        version: "v1.4.1".into(),
+        license: String::new(),
+        url,
+        // 上游 v1.4.1 linux 包的摘要开头，与服务返回的内容对不上
+        sha256: "c23fe4e4".to_string() + &"0".repeat(56),
+        archive: "tar.gz".into(),
+        bin: "agent-desktop".into(),
+        args: vec!["mcp".into()],
+    };
+    let s = start(Opts {
+        spec: Some(spec),
+        ..Default::default()
+    })
+    .await;
+    s.wait_driver("error").await;
+    let st = s.st.driver.status();
+    assert_eq!(st.reason_code, Some("download_failed"), "{st:?}");
+    assert!(st.detail.contains("SHA-256 不一致"), "{}", st.detail);
+    assert!(st.can_retry);
+    let h = http("GET", s.url("/healthz"), vec![], None).await.json();
+    assert_eq!(h["driver_state"], "error");
+    // .part、压缩包、解压目录都不存在
+    let drivers = s.st.paths.drivers_dir();
+    let dl = drivers.join(".download");
+    let left: Vec<_> = std::fs::read_dir(&dl)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "下载目录有残留：{left:?}");
+    assert!(!drivers.join("agent-desktop").exists());
+    // 调用 MCP 返回驱动不可用
+    let r = s.call("desktop_screenshot", json!({})).await;
+    assert_eq!(r.status, 503);
     s.stop().await;
 }
