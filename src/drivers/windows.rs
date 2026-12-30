@@ -1,14 +1,20 @@
 //! Windows 驱动：CursorTouch/Windows-MCP（R14-19）。
 //!
-//! 安装流程（首次 `serve`，或 `drivers.toml` 里的版本变了）：
+//! 安装流程（首次 `serve`，或 `drivers.toml` / 锁定清单变了）：
 //! 1. 下载锁定版本的 astral-sh/uv（GitHub Release 的 `uv-x86_64-pc-windows-msvc.zip`，可加镜像前缀、走插件代理），
 //!    核对 SHA-256，不一致删掉报错；只解出 `uv.exe` 到 `drivers/uv/<版本>/`。
-//! 2. `uv tool install windows-mcp==<锁定版本> --python 3.14`：Python 由 uv 下载管理，
-//!    `UV_TOOL_DIR`、`UV_TOOL_BIN_DIR`、`UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR`
-//!    全部指到插件 `drivers/` 下，不写注册表、不往用户 PATH 目录放文件、不读用户的 uv 配置，
-//!    也不继承用户环境里的 `UV_*`、`NO_PROXY`；
+//! 2. `uv venv --python 3.14 drivers/windows-mcp/<版本>/venv`：Python 由 uv 下载管理。
+//! 3. `uv pip install --require-hashes --only-binary :all: -r <锁定清单>`（#2011）：windows-mcp 及全部依赖的版本和
+//!    SHA-256 来自编译进插件的 `locks/windows-x64.txt`，任何一个包的哈希对不上整个安装失败，删掉未装完的目录，
+//!    驱动进入可重试的 `download_failed`，错误里写明是哪个包。
+//!    `UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR` 全部指到插件 `drivers/` 下，不写注册表、
+//!    不往用户 PATH 目录放文件、不读用户的 uv 配置，也不继承用户环境里的 `UV_*`、`NO_PROXY`；
 //!    代理按插件设置传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），镜像前缀用于 Python 下载（`UV_PYTHON_INSTALL_MIRROR`）。
-//! 3. 装好后写 `.installed` 标记；之后启动 `windows-mcp serve --transport stdio`。
+//! 4. 装好后写 `.installed` 标记（含锁定清单的 SHA-256）；之后启动 `windows-mcp serve --transport stdio`。
+//!
+//! 为什么不用 `uv tool install --constraints <清单>`：uv 0.14.0 的 `uv tool install` 不核对 constraints（以及
+//! `--with-requirements`）里的哈希，也没有 `--require-hashes`，实测把某个依赖的哈希改错照样装上；
+//! `uv pip install --require-hashes` 才强制每个包都有哈希且对得上。
 //!
 //! 会话判断：插件进程的会话 id 为 0（服务、计划任务以 SYSTEM 运行）时没有桌面，`/mcp` 返回 `no_desktop_session`。
 
@@ -22,9 +28,163 @@ use std::time::Duration;
 pub const PYTHON_DOWNLOAD_BASE: &str =
     "https://github.com/astral-sh/python-build-standalone/releases/download";
 
+/// 锁定清单的解析目标平台（`uv pip compile --python-platform`）。
+pub const LOCK_PLATFORM: &str = "x86_64-pc-windows-msvc";
+
+/// 编译进插件的 windows-mcp 及全部依赖的哈希锁定清单（#2011，`cargo run --example lock_windows` 生成）。
+pub const WINDOWS_LOCK: &str = include_str!("../../locks/windows-x64.txt");
+
+/// 安装时写到驱动目录里的清单文件名（交给 `uv pip install -r`）。
+pub const LOCK_FILE: &str = "requirements.lock.txt";
+
 /// 会话判断（R14-20，项目经理定：会话 id 为 0 时没有桌面）。取不到会话 id 时按有桌面处理，交给驱动自己报错。
 pub fn session_has_desktop(session_id: Option<u32>) -> bool {
     session_id != Some(0)
+}
+
+/// 锁定清单开头的说明行：包名、版本、Python、平台、解析截止时间，和 `drivers.toml` 对得上才能用。
+pub fn lock_header(spec: &DriverSpec) -> String {
+    format!(
+        "# {pkg} {ver} 及全部依赖的哈希锁定清单（Windows x64），由 `cargo run --example lock_windows` 按 drivers.toml 生成，勿手改。\n\
+         # package: {pkg}=={ver}\n\
+         # python: {py}\n\
+         # platform: {LOCK_PLATFORM}\n\
+         # exclude-newer: {en}\n",
+        pkg = spec.package,
+        ver = spec.version,
+        py = spec.python,
+        en = spec.exclude_newer,
+    )
+}
+
+/// 锁定清单里的一个包。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPkg {
+    /// 规范化后的包名（小写，`-_.` 统一成 `-`）
+    pub name: String,
+    pub version: String,
+    /// `sha256:<64 位十六进制>`
+    pub hashes: Vec<String>,
+}
+
+/// PyPI 包名规范化（PEP 503）。
+pub fn normalize_name(n: &str) -> String {
+    let mut out = String::new();
+    let mut sep = false;
+    for c in n.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            sep = true;
+        } else {
+            if sep && !out.is_empty() {
+                out.push('-');
+            }
+            sep = false;
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// 解析锁定清单：每项必须是 `name==version` 加至少一个 `--hash=sha256:…`，不许范围、标记、选项行、重复项。
+pub fn parse_lock(text: &str) -> Result<Vec<LockedPkg>, String> {
+    let mut logical = Vec::new();
+    let mut cur = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if cur.is_empty() && (t.is_empty() || t.starts_with('#')) {
+            continue;
+        }
+        match t.strip_suffix('\\') {
+            Some(head) => {
+                cur.push_str(head);
+                cur.push(' ');
+            }
+            None => {
+                cur.push_str(t);
+                logical.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        return Err("锁定清单最后一行以续行符结尾".into());
+    }
+    let mut pkgs: Vec<LockedPkg> = Vec::new();
+    for l in logical {
+        let mut it = l.split_whitespace();
+        let first = it.next().unwrap_or("");
+        if first.starts_with('-') || first.contains(';') {
+            return Err(format!("锁定清单里不许有选项或环境标记：{first}"));
+        }
+        let (name, version) = first
+            .split_once("==")
+            .filter(|(n, v)| {
+                !n.is_empty()
+                    && n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '!'))
+            })
+            .ok_or_else(|| format!("锁定清单里的 {first} 不是 name==version"))?;
+        let mut hashes = Vec::new();
+        for tok in it {
+            let h = tok
+                .strip_prefix("--hash=sha256:")
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    format!("{first}：不认识的 {tok}（只许 --hash=sha256:<64 位十六进制>）")
+                })?;
+            hashes.push(format!("sha256:{}", h.to_ascii_lowercase()));
+        }
+        if hashes.is_empty() {
+            return Err(format!("{first} 没有哈希"));
+        }
+        let name = normalize_name(name);
+        if pkgs.iter().any(|p| p.name == name) {
+            return Err(format!("锁定清单里 {name} 出现了两次"));
+        }
+        pkgs.push(LockedPkg {
+            name,
+            version: version.to_string(),
+            hashes,
+        });
+    }
+    Ok(pkgs)
+}
+
+/// 锁定清单与 `drivers.toml` 是否一致：开头的包名、版本、Python、平台、解析截止时间都要对上，
+/// 清单里要有 `package==version` 本身，每个包都有哈希。`drivers.toml` 升级版本没重新生成清单时这里失败。
+pub fn check_lock(spec: &DriverSpec, text: &str) -> Result<Vec<LockedPkg>, String> {
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("# {k}: ")))
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let want = [
+        ("package", format!("{}=={}", spec.package, spec.version)),
+        ("python", spec.python.clone()),
+        ("platform", LOCK_PLATFORM.to_string()),
+        ("exclude-newer", spec.exclude_newer.clone()),
+    ];
+    for (k, v) in &want {
+        let got = field(k);
+        if got != v {
+            return Err(format!(
+                "锁定清单的 {k} 是「{got}」，drivers.toml 是「{v}」：按 README 用 `cargo run --example lock_windows` 重新生成"
+            ));
+        }
+    }
+    let pkgs = parse_lock(text)?;
+    let me = normalize_name(&spec.package);
+    match pkgs.iter().find(|p| p.name == me) {
+        Some(p) if p.version == spec.version => Ok(pkgs),
+        Some(p) => Err(format!(
+            "锁定清单里 {me} 是 {}，drivers.toml 是 {}",
+            p.version, spec.version
+        )),
+        None => Err(format!("锁定清单里没有 {me}")),
+    }
 }
 
 /// 安装位置（全部在插件 `drivers/` 下）。
@@ -32,10 +192,10 @@ pub fn session_has_desktop(session_id: Option<u32>) -> bool {
 pub struct UvLayout {
     /// `drivers/uv/<uv 版本>/`，里面是 `uv.exe` 和 `.sha256`
     pub uv_dir: PathBuf,
-    /// `drivers/<driver>/<版本>/`，里面是 `tools/`、`bin/`、`.installed`
+    /// `drivers/<driver>/<版本>/`，里面是 `venv/`、锁定清单、`.installed`
     pub root: PathBuf,
-    pub tool_dir: PathBuf,
-    pub tool_bin_dir: PathBuf,
+    /// `drivers/<driver>/<版本>/venv/`：windows-mcp 及依赖装在这里
+    pub venv_dir: PathBuf,
     /// `drivers/python/`（各版本共用）
     pub python_dir: PathBuf,
     pub python_bin_dir: PathBuf,
@@ -49,8 +209,7 @@ impl UvLayout {
         let root = drivers_dir.join(&spec.driver).join(&spec.version);
         Self {
             uv_dir: drivers_dir.join("uv").join(uv_ver),
-            tool_dir: root.join("tools"),
-            tool_bin_dir: root.join("bin"),
+            venv_dir: root.join("venv"),
             root,
             python_dir: drivers_dir.join("python"),
             python_bin_dir: drivers_dir.join("python").join("bin"),
@@ -63,9 +222,23 @@ impl UvLayout {
         self.uv_dir.join(exe_name(bin))
     }
 
-    /// 装好后驱动可执行文件的位置（uv 把工具的入口放在 `UV_TOOL_BIN_DIR`）。
+    /// venv 里放可执行文件的目录（Windows `Scripts`，其他 `bin`）
+    pub fn venv_scripts(&self) -> PathBuf {
+        self.venv_dir
+            .join(if cfg!(windows) { "Scripts" } else { "bin" })
+    }
+
+    pub fn venv_python(&self) -> PathBuf {
+        self.venv_scripts().join(exe_name("python"))
+    }
+
+    /// 装好后驱动可执行文件的位置（包的入口程序在 venv 的 `Scripts/`）。
     pub fn driver_bin(&self, spec: &DriverSpec) -> PathBuf {
-        self.tool_bin_dir.join(exe_name(&spec.bin))
+        self.venv_scripts().join(exe_name(&spec.bin))
+    }
+
+    pub fn lock_file(&self) -> PathBuf {
+        self.root.join(LOCK_FILE)
     }
 
     pub fn marker(&self) -> PathBuf {
@@ -73,28 +246,49 @@ impl UvLayout {
     }
 }
 
-/// `.installed` 标记的内容：包名、版本、Python、uv 版本、解析截止时间都对上才算装好。
-pub fn install_fingerprint(spec: &DriverSpec) -> String {
+/// `.installed` 标记的内容：包名、版本、Python、uv 版本、解析截止时间、锁定清单都对上才算装好。
+pub fn install_fingerprint(spec: &DriverSpec, lock: &str) -> String {
+    use sha2::{Digest, Sha256};
     let uv_ver = spec.uv.as_ref().map(|u| u.version.as_str()).unwrap_or("");
     format!(
-        "{}=={} python {} uv {} exclude-newer {}",
-        spec.package, spec.version, spec.python, uv_ver, spec.exclude_newer
+        "{}=={} python {} uv {} exclude-newer {} lock sha256:{}",
+        spec.package,
+        spec.version,
+        spec.python,
+        uv_ver,
+        spec.exclude_newer,
+        hex::encode(Sha256::digest(lock.as_bytes()))
     )
 }
 
-/// `uv tool install` 的参数。版本锁死（`==`），依赖按 `exclude_newer` 的时间点解析，保证每次装出来一样。
-pub fn uv_install_args(spec: &DriverSpec) -> Vec<String> {
-    let mut a = vec![
-        "tool".to_string(),
-        "install".to_string(),
-        "--python".to_string(),
+/// `uv venv` 的参数：Python 由 uv 下载管理（`UV_PYTHON_PREFERENCE=only-managed`）。
+pub fn uv_venv_args(spec: &DriverSpec, layout: &UvLayout) -> Vec<String> {
+    vec![
+        "venv".into(),
+        "--no-project".into(),
+        "--python".into(),
         spec.python.clone(),
-    ];
-    // exclude_newer 必填（parse_drivers 已校验为 RFC 3339）
-    a.push("--exclude-newer".into());
-    a.push(spec.exclude_newer.clone());
-    a.push(format!("{}=={}", spec.package, spec.version));
-    a
+        layout.venv_dir.display().to_string(),
+    ]
+}
+
+/// `uv pip install` 的参数：按锁定清单装，`--require-hashes` 要求每个包（含依赖）都在清单里且哈希对上，
+/// `--only-binary :all:` 只装 wheel（不在用户电脑上跑任何包的构建脚本）。
+/// 不传 `--exclude-newer`：清单已把每个包的版本和哈希锁死，它对结果没有作用，反而要求索引给出每个文件的
+/// 上传时间（PEP 700），只提供 HTML（PEP 503）页面的镜像会被全部滤掉而装不上。`exclude_newer` 只用于生成清单，
+/// 并由 [`check_lock`] 核对清单开头一致。
+pub fn uv_install_args(layout: &UvLayout) -> Vec<String> {
+    vec![
+        "pip".into(),
+        "install".into(),
+        "--python".into(),
+        layout.venv_python().display().to_string(),
+        "--require-hashes".into(),
+        "--only-binary".into(),
+        ":all:".into(),
+        "-r".into(),
+        layout.lock_file().display().to_string(),
+    ]
 }
 
 /// 代理相关的环境变量名（大小写两套都处理，避免用户环境里的旧值混进来）。
@@ -135,14 +329,12 @@ pub fn uv_env(
     let mut v: Vec<(String, Option<String>)> =
         PROXY_VARS.iter().map(|k| (k.to_string(), None)).collect();
     v.extend(
-        ["NO_PROXY", "no_proxy"]
+        ["NO_PROXY", "no_proxy", "VIRTUAL_ENV", "CONDA_PREFIX"]
             .iter()
             .map(|k| (k.to_string(), None)),
     );
     v.extend(inherited_to_clear(inherited).into_iter().map(|k| (k, None)));
     v.extend([
-        ("UV_TOOL_DIR".to_string(), p(&layout.tool_dir)),
-        ("UV_TOOL_BIN_DIR".to_string(), p(&layout.tool_bin_dir)),
         ("UV_PYTHON_INSTALL_DIR".to_string(), p(&layout.python_dir)),
         ("UV_PYTHON_BIN_DIR".to_string(), p(&layout.python_bin_dir)),
         ("UV_CACHE_DIR".to_string(), p(&layout.cache_dir)),
@@ -190,7 +382,7 @@ pub struct Hooks<'a> {
     pub line: &'a (dyn Fn(&str) + Sync),
 }
 
-/// 检查 `drivers/` 里是否已装好锁定版本，没有就下载 uv 并用它安装。返回驱动可执行文件路径。
+/// 检查 `drivers/` 里是否已按内置锁定清单装好，没有就下载 uv 并用它安装。返回驱动可执行文件路径。
 pub fn ensure_installed(
     drivers_dir: &Path,
     spec: &DriverSpec,
@@ -199,10 +391,33 @@ pub fn ensure_installed(
     pypi_mirror: &str,
     hooks: &Hooks,
 ) -> Result<PathBuf, String> {
-    let uv = spec.uv.as_ref().ok_or("drivers.toml 缺少 uv")?;
+    ensure_installed_with_lock(
+        drivers_dir,
+        spec,
+        WINDOWS_LOCK,
+        proxy,
+        mirror,
+        pypi_mirror,
+        hooks,
+    )
+}
+
+/// 同 [`ensure_installed`]，锁定清单由调用方给（测试用）。
+pub(crate) fn ensure_installed_with_lock(
+    drivers_dir: &Path,
+    spec: &DriverSpec,
+    lock: &str,
+    proxy: &Effective,
+    mirror: &str,
+    pypi_mirror: &str,
+    hooks: &Hooks,
+) -> Result<PathBuf, String> {
+    spec.uv.as_ref().ok_or("drivers.toml 缺少 uv")?;
+    // 清单和 drivers.toml 对不上是打包错误：不下载、不安装
+    check_lock(spec, lock).map_err(|e| format!("内置锁定清单不可用：{e}"))?;
     let layout = UvLayout::new(drivers_dir, spec);
     let bin = layout.driver_bin(spec);
-    let fp = install_fingerprint(spec);
+    let fp = install_fingerprint(spec, lock);
     if bin.exists()
         && std::fs::read_to_string(layout.marker())
             .map(|s| s.trim() == fp)
@@ -214,22 +429,6 @@ pub fn ensure_installed(
     if (hooks.stopping)() {
         return Err("插件正在停止，已中止安装".into());
     }
-    // 上次没装完的整个删掉重来（uv 的工具环境里有绝对路径，不能先装到临时目录再改名）
-    let _ = std::fs::remove_dir_all(&layout.root);
-    for d in [&layout.root, &layout.python_dir, &layout.cache_dir] {
-        std::fs::create_dir_all(d).map_err(|e| format!("建目录失败：{}：{e}", d.display()))?;
-    }
-    (hooks.stage)(format!(
-        "正在用 uv {} 安装 {} {} 与 Python {}（首次约百 MB，慢网要几分钟）",
-        uv.version, spec.package, spec.version, spec.python
-    ));
-    crate::log_info!(
-        "uv 安装 {}=={}（Python {}，解析截止 {}）",
-        spec.package,
-        spec.version,
-        spec.python,
-        spec.exclude_newer
-    );
     let inherited: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
@@ -237,18 +436,93 @@ pub fn ensure_installed(
         crate::log_info!("PyPI 镜像：{}", pypi_mirror.trim());
     }
     let env = uv_env(&layout, proxy, mirror, pypi_mirror, &inherited);
-    run_uv(&uv_bin, &uv_install_args(spec), &env, hooks)?;
-    if !bin.exists() {
-        return Err(format!(
-            "uv 安装完成，但没找到 {}",
-            layout.driver_bin(spec).display()
-        ));
+    install_locked(&uv_bin, &layout, spec, lock, &env, hooks)
+}
+
+/// 删掉整个驱动目录（不存在算成功）。Windows 上刚被 Job Object 结束的 uv / Python 可能还短暂占着文件，
+/// 删除失败时隔 200 ms 再试，最多 5 次（约 1 秒）；其他系统只删一次。
+fn remove_driver_dir(root: &Path) -> std::io::Result<()> {
+    let tries = if cfg!(windows) { 5 } else { 1 };
+    let mut n = 0;
+    loop {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                n += 1;
+                if n >= tries {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
     }
-    std::fs::write(layout.marker(), &fp).map_err(|e| format!("写安装标记失败：{e}"))?;
-    crate::log_info!(
-        "{} {} 已安装：{}",
+}
+
+/// 用已核对的 uv 按锁定清单安装：先整个删掉驱动目录，`uv venv` + `uv pip install --require-hashes`，
+/// 成功后写标记。任何一步失败（含哈希不符、插件停止）都删掉驱动目录，不留半装状态。
+pub(crate) fn install_locked(
+    uv_bin: &Path,
+    layout: &UvLayout,
+    spec: &DriverSpec,
+    lock: &str,
+    env: &[(String, Option<String>)],
+    hooks: &Hooks,
+) -> Result<PathBuf, String> {
+    let uv_ver = spec.uv.as_ref().map(|u| u.version.as_str()).unwrap_or("");
+    let pkgs = check_lock(spec, lock).map_err(|e| format!("内置锁定清单不可用：{e}"))?;
+    // 上次没装完的整个删掉重来（venv 里有绝对路径，不能先装到临时目录再改名）
+    remove_driver_dir(&layout.root)
+        .map_err(|e| format!("删除上次未装完的 {} 失败：{e}", layout.root.display()))?;
+    for d in [&layout.root, &layout.python_dir, &layout.cache_dir] {
+        std::fs::create_dir_all(d).map_err(|e| format!("建目录失败：{}：{e}", d.display()))?;
+    }
+    (hooks.stage)(format!(
+        "正在用 uv {uv_ver} 安装 {} {} 与 Python {}（按锁定清单核对 {} 个包的哈希；首次约百 MB，慢网要几分钟）",
         spec.package,
         spec.version,
+        spec.python,
+        pkgs.len()
+    ));
+    crate::log_info!(
+        "uv 按锁定清单安装 {}=={}（{} 个包，Python {}，解析截止 {}）",
+        spec.package,
+        spec.version,
+        pkgs.len(),
+        spec.python,
+        spec.exclude_newer
+    );
+    let bin = layout.driver_bin(spec);
+    let res = (|| {
+        std::fs::write(layout.lock_file(), lock).map_err(|e| format!("写锁定清单失败：{e}"))?;
+        run_uv(
+            uv_bin,
+            &uv_venv_args(spec, layout),
+            env,
+            &layout.root,
+            hooks,
+        )?;
+        if (hooks.stopping)() {
+            return Err("插件正在停止，已中止安装".to_string());
+        }
+        run_uv(uv_bin, &uv_install_args(layout), env, &layout.root, hooks)?;
+        if !bin.exists() {
+            return Err(format!("uv 安装完成，但没找到 {}", bin.display()));
+        }
+        std::fs::write(layout.marker(), install_fingerprint(spec, lock))
+            .map_err(|e| format!("写安装标记失败：{e}"))
+    })();
+    if let Err(e) = res {
+        if let Err(re) = remove_driver_dir(&layout.root) {
+            crate::log_warn!("删除未装完的 {} 失败：{re}", layout.root.display());
+        }
+        return Err(e);
+    }
+    crate::log_info!(
+        "{} {} 已安装（锁定清单 {} 个包哈希全部核对）：{}",
+        spec.package,
+        spec.version,
+        pkgs.len(),
         bin.display()
     );
     Ok(bin)
@@ -305,17 +579,133 @@ fn ensure_uv(
     Ok(uv_bin)
 }
 
-/// 运行 uv，输出逐行交给 `hooks.line`；插件停止时结束 uv 进程。
+/// uv 输出里「Hash mismatch for `<包>==<版本>`」的包名版本。
+pub fn hash_mismatch_pkg(line: &str) -> Option<String> {
+    let rest = line.split_once("Hash mismatch for `")?.1;
+    let pkg = rest.split('`').next()?.trim();
+    (!pkg.is_empty()).then(|| pkg.to_string())
+}
+
+/// uv 报的一处哈希不符：包名版本、清单里的哈希、实际算出的哈希（十六进制，不带 `sha256:`）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashMismatch {
+    pub pkg: String,
+    pub expected: Vec<String>,
+    pub computed: Option<String>,
+}
+
+/// 逐行解析 uv 输出里的哈希不符段落（uv 0.14）：
+///
+/// ```text
+///   cause: Hash mismatch for `pyflakes==3.2.0`
+///
+///          Expected:
+///            sha256:1111…
+///
+///          Computed:
+///            sha256:84b5…
+/// ```
+#[derive(Debug, Default)]
+pub struct MismatchParser {
+    pub found: Vec<HashMismatch>,
+    cur: Option<usize>,
+    /// 0 不在段落里，1 Expected，2 Computed
+    section: u8,
+}
+
+impl MismatchParser {
+    pub fn feed(&mut self, line: &str) {
+        if let Some(p) = hash_mismatch_pkg(line) {
+            let i = match self.found.iter().position(|m| m.pkg == p) {
+                Some(i) => i,
+                None => {
+                    self.found.push(HashMismatch {
+                        pkg: p,
+                        ..Default::default()
+                    });
+                    self.found.len() - 1
+                }
+            };
+            self.cur = Some(i);
+            self.section = 0;
+            return;
+        }
+        let Some(i) = self.cur else { return };
+        let t = line.trim();
+        match t {
+            "" => {}
+            "Expected:" => self.section = 1,
+            "Computed:" => self.section = 2,
+            _ => {
+                let h = t
+                    .strip_prefix("sha256:")
+                    .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                match (h, self.section) {
+                    (Some(h), 1) => {
+                        let m = &mut self.found[i];
+                        if !m.expected.iter().any(|x| x == h) {
+                            m.expected.push(h.to_string());
+                        }
+                    }
+                    (Some(h), 2) => self.found[i].computed = Some(h.to_string()),
+                    _ => {
+                        // 段落结束
+                        self.cur = None;
+                        self.section = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 「pkg（清单 sha256:前12位…，实际 sha256:前12位…）」，多处用顿号连接；清单里同一包有多个哈希时最多列 3 个。
+    pub fn summary(&self) -> String {
+        let p = |h: &str| format!("{}…", &h[..h.len().min(12)]);
+        self.found
+            .iter()
+            .map(|m| {
+                let mut parts = Vec::new();
+                if !m.expected.is_empty() {
+                    let mut e = m
+                        .expected
+                        .iter()
+                        .take(3)
+                        .map(|h| p(h))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if m.expected.len() > 3 {
+                        e.push_str(&format!(" 等 {} 个", m.expected.len()));
+                    }
+                    parts.push(format!("清单 sha256:{e}"));
+                }
+                if let Some(c) = &m.computed {
+                    parts.push(format!("实际 sha256:{}", p(c)));
+                }
+                if parts.is_empty() {
+                    m.pkg.clone()
+                } else {
+                    format!("{}（{}）", m.pkg, parts.join("，"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+/// 运行 uv（工作目录 `cwd`），输出逐行交给 `hooks.line`；插件停止时结束 uv 进程。
+/// 失败时若输出里有哈希不符，错误写明是哪些包。
 fn run_uv(
     uv_bin: &Path,
     args: &[String],
     env: &[(String, Option<String>)],
+    cwd: &Path,
     hooks: &Hooks,
 ) -> Result<(), String> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(uv_bin);
     cmd.args(args)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -359,8 +749,10 @@ fn run_uv(
     }
     drop(tx);
     let mut last: std::collections::VecDeque<String> = Default::default();
-    let take_lines = |last: &mut std::collections::VecDeque<String>| {
+    let mut mismatch = MismatchParser::default();
+    let mut take_lines = |last: &mut std::collections::VecDeque<String>| {
         while let Ok(l) = rx.try_recv() {
+            mismatch.feed(&l);
             let short: String = l.chars().take(500).collect();
             (hooks.line)(&short);
             last.push_back(short);
@@ -398,6 +790,11 @@ fn run_uv(
     take_lines(&mut last);
     if status.success() {
         Ok(())
+    } else if !mismatch.found.is_empty() {
+        Err(format!(
+            "uv 安装失败（{status}）：哈希与插件内置锁定清单不符的包：{}。PyPI 镜像或代理返回的文件和锁定的不一致，已删除未装完的文件；可换镜像或代理后在设置页重试",
+            mismatch.summary()
+        ))
     } else {
         Err(format!(
             "uv 安装失败（{status}）：{}",
@@ -635,8 +1032,7 @@ pub(crate) mod tests {
         for p in [
             &l.uv_dir,
             &l.root,
-            &l.tool_dir,
-            &l.tool_bin_dir,
+            &l.venv_dir,
             &l.python_dir,
             &l.python_bin_dir,
             &l.cache_dir,
@@ -645,28 +1041,183 @@ pub(crate) mod tests {
         }
         assert_eq!(l.uv_dir, d.join("uv").join("0.14.0"));
         assert_eq!(l.root, d.join("windows-mcp").join("0.9.1"));
+        assert_eq!(l.venv_dir, l.root.join("venv"));
+        assert_eq!(l.lock_file(), l.root.join(LOCK_FILE));
+        let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
         assert_eq!(
             l.driver_bin(&spec()),
-            l.tool_bin_dir.join(exe_name("windows-mcp"))
+            l.venv_dir.join(scripts).join(exe_name("windows-mcp"))
         );
     }
 
     #[test]
-    fn install_args_pin_exact_version() {
-        let a = uv_install_args(&spec());
+    fn install_args_require_hashes_from_lock() {
+        let l = UvLayout::new(Path::new("/d"), &spec());
+        assert_eq!(
+            uv_venv_args(&spec(), &l),
+            vec![
+                "venv".to_string(),
+                "--no-project".into(),
+                "--python".into(),
+                "3.14".into(),
+                l.venv_dir.display().to_string()
+            ]
+        );
+        let a = uv_install_args(&l);
         assert_eq!(
             a,
             vec![
-                "tool",
-                "install",
-                "--python",
-                "3.14",
-                "--exclude-newer",
-                "2026-12-30T00:00:00Z",
-                "windows-mcp==0.9.1"
+                "pip".to_string(),
+                "install".into(),
+                "--python".into(),
+                l.venv_python().display().to_string(),
+                "--require-hashes".into(),
+                "--only-binary".into(),
+                ":all:".into(),
+                "-r".into(),
+                l.lock_file().display().to_string(),
             ]
         );
-        assert!(install_fingerprint(&spec()).contains("windows-mcp==0.9.1 python 3.14 uv 0.14.0"));
+        // 安装时不按上传时间过滤（HTML 镜像没有上传时间，M1）
+        assert!(!a.iter().any(|x| x.contains("exclude-newer")), "{a:?}");
+        let fp = install_fingerprint(&spec(), WINDOWS_LOCK);
+        assert!(
+            fp.contains("windows-mcp==0.9.1 python 3.14 uv 0.14.0"),
+            "{fp}"
+        );
+        // 清单变了标记就对不上（触发重装）
+        assert_ne!(
+            fp,
+            install_fingerprint(&spec(), &format!("{WINDOWS_LOCK}\n"))
+        );
+    }
+
+    /// 内置锁定清单与 drivers.toml 一致（#2011）：升级 windows-mcp 版本或改 exclude_newer / python
+    /// 而没重新生成 locks/windows-x64.txt 时这里失败。
+    #[test]
+    fn embedded_lock_matches_drivers_toml() {
+        let specs = crate::driver::parse_drivers(crate::driver::DRIVERS_TOML).unwrap();
+        let win = &specs["windows-x64"];
+        let pkgs = check_lock(win, WINDOWS_LOCK).unwrap();
+        assert!(WINDOWS_LOCK.starts_with(&lock_header(win)));
+        assert!(pkgs.len() > 10, "{}", pkgs.len());
+        assert!(pkgs.iter().all(|p| !p.hashes.is_empty()));
+        // 测试里用的 spec() 与 drivers.toml 相同
+        assert_eq!(win.package, spec().package);
+        assert_eq!(win.version, spec().version);
+        assert_eq!(win.exclude_newer, spec().exclude_newer);
+    }
+
+    fn test_lock(s: &DriverSpec, body: &str) -> String {
+        format!("{}{body}", lock_header(s))
+    }
+
+    const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    #[test]
+    fn check_lock_rejects_inconsistency() {
+        let s = spec();
+        let good = format!(
+            "pywin32==312 \\\n    --hash=sha256:{H1}\n    # via windows-mcp\nWindows_MCP==0.9.1 \\\n    --hash=sha256:{H1} \\\n    --hash=sha256:{H2}\n"
+        );
+        let pkgs = check_lock(&s, &test_lock(&s, &good)).unwrap();
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[1].name, "windows-mcp");
+        assert_eq!(pkgs[1].hashes.len(), 2);
+        // drivers.toml 升级了版本 / 改了截止时间 / Python，清单没重新生成
+        let fs: [fn(&mut DriverSpec); 3] = [
+            |x: &mut DriverSpec| x.version = "0.9.2".into(),
+            |x: &mut DriverSpec| x.exclude_newer = "2027-01-01T00:00:00Z".into(),
+            |x: &mut DriverSpec| x.python = "3.13".into(),
+        ];
+        for f in fs {
+            let mut s2 = s.clone();
+            f(&mut s2);
+            let e = check_lock(&s2, &test_lock(&s, &good)).unwrap_err();
+            assert!(e.contains("重新生成"), "{e}");
+        }
+        // 开头对上了，正文里的版本没对上 / 没有本包
+        let e = check_lock(
+            &s,
+            &test_lock(&s, &good.replace("MCP==0.9.1", "MCP==0.9.0")),
+        )
+        .unwrap_err();
+        assert!(e.contains("0.9.0"), "{e}");
+        let e = check_lock(
+            &s,
+            &test_lock(&s, &format!("pywin32==312 --hash=sha256:{H1}\n")),
+        )
+        .unwrap_err();
+        assert!(e.contains("没有 windows-mcp"), "{e}");
+        // 缺哈希、范围写法、环境标记、选项行、坏哈希、重复项
+        for (body, want) in [
+            ("windows-mcp==0.9.1\n".to_string(), "没有哈希"),
+            (format!("windows-mcp>=0.9.1 --hash=sha256:{H1}\n"), "name==version"),
+            (
+                format!("windows-mcp==0.9.1 ; sys_platform == 'win32' --hash=sha256:{H1}\n"),
+                "不认识",
+            ),
+            (
+                format!("--index-url https://192.0.2.1/simple\nwindows-mcp==0.9.1 --hash=sha256:{H1}\n"),
+                "选项",
+            ),
+            ("windows-mcp==0.9.1 --hash=sha256:abc\n".to_string(), "不认识"),
+            ("windows-mcp==0.9.1 --hash=md5:abc\n".to_string(), "不认识"),
+            (
+                format!("windows-mcp==0.9.1 --hash=sha256:{H1}\nwindows_mcp==0.9.1 --hash=sha256:{H2}\n"),
+                "两次",
+            ),
+        ] {
+            let e = check_lock(&s, &test_lock(&s, &body)).unwrap_err();
+            assert!(e.contains(want), "{body}: {e}");
+        }
+        assert_eq!(normalize_name("Py_Key.Value--aio"), "py-key-value-aio");
+    }
+
+    #[test]
+    fn hash_mismatch_line_parsed() {
+        assert_eq!(
+            hash_mismatch_pkg("  cause: Hash mismatch for `pydantic-core==2.50.5`").as_deref(),
+            Some("pydantic-core==2.50.5")
+        );
+        assert_eq!(hash_mismatch_pkg("Resolved 83 packages"), None);
+    }
+
+    /// uv 0.14 的哈希不符输出：错误里带清单和实际哈希的前几位（S2）
+    #[test]
+    fn hash_mismatch_expected_computed_parsed() {
+        let out = format!(
+            "Resolved 1 package in 137ms\nerror: Failed to download `pyflakes==3.2.0`\n  cause: Hash mismatch for `pyflakes==3.2.0`\n\n         Expected:\n           sha256:{H1}\n           sha256:{H2}\n\n         Computed:\n           sha256:84b5be138a2dfbb40689ca07e2152deb896a65c3a3e24c251c5c62489568074a\nhint: something else\n"
+        );
+        let mut p = MismatchParser::default();
+        for l in out.lines() {
+            p.feed(l);
+        }
+        assert_eq!(
+            p.found,
+            vec![HashMismatch {
+                pkg: "pyflakes==3.2.0".into(),
+                expected: vec![H1.into(), H2.into()],
+                computed: Some(
+                    "84b5be138a2dfbb40689ca07e2152deb896a65c3a3e24c251c5c62489568074a".into()
+                ),
+            }]
+        );
+        assert_eq!(
+            p.summary(),
+            "pyflakes==3.2.0（清单 sha256:111111111111…/222222222222…，实际 sha256:84b5be138a2d…）"
+        );
+        // 只有 cause 行（老版本 uv 或输出被截断）时只写包名；hint 之后的 sha256 行不再算进去
+        let mut p = MismatchParser::default();
+        for l in [
+            "  cause: Hash mismatch for `a==1`",
+            "hint: x",
+            "  sha256:abcd",
+        ] {
+            p.feed(l);
+        }
+        assert_eq!(p.summary(), "a==1");
     }
 
     /// 模拟用户环境：旧代理、uv 的索引 / 离线 / 不校验主机、NO_PROXY（大小写混着）。
@@ -718,8 +1269,6 @@ pub(crate) mod tests {
             assert_eq!(m.get(k), Some(&u), "{k}");
         }
         assert!(!m.contains_key("https_proxy"));
-        assert_eq!(m["UV_TOOL_DIR"], l.tool_dir.display().to_string());
-        assert_eq!(m["UV_TOOL_BIN_DIR"], l.tool_bin_dir.display().to_string());
         assert_eq!(
             m["UV_PYTHON_INSTALL_DIR"],
             l.python_dir.display().to_string()
@@ -945,29 +1494,70 @@ pub(crate) mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// 真实走一遍：下载假 uv（shell 脚本）→ 核对 → 解出 → 带环境变量运行 → 写标记；第二次直接用已装的。
+    /// 假 uv（shell 脚本）：`venv` 建目录，`pip install` 在 venv 里放驱动入口；参数、环境、清单内容记到缓存目录。
+    /// `FAKE_UV_MISMATCH` 非空时 `pip install` 像真 uv 一样报那个包哈希不符并退出 1（之前先往 venv 写点东西，模拟半装）。
     #[cfg(unix)]
-    #[test]
-    fn uv_tool_install_flow_with_fake_uv() {
-        use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir().unwrap();
-        let script = br#"#!/bin/sh
+    const FAKE_UV: &[u8] = br#"#!/bin/sh
 env > "$UV_CACHE_DIR/env.txt"
-echo "$@" > "$UV_CACHE_DIR/args.txt"
-echo "Resolved 20 packages" >&2
-mkdir -p "$UV_TOOL_BIN_DIR"
-printf '#!/bin/sh\n' > "$UV_TOOL_BIN_DIR/windows-mcp"
-chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
+echo "$@" >> "$UV_CACHE_DIR/args.txt"
+case "$1" in
+venv)
+  for a; do d=$a; done
+  mkdir -p "$d/bin"
+  printf '#!/bin/sh\n' > "$d/bin/python"
+  ;;
+pip)
+  prev=; for a; do [ "$prev" = --python ] && py=$a; [ "$prev" = -r ] && req=$a; prev=$a; done
+  cp "$req" "$UV_CACHE_DIR/lock-seen.txt"
+  echo "Resolved 2 packages" >&2
+  b=$(dirname "$py")
+  if [ -n "$(cat "$UV_CACHE_DIR/mismatch" 2>/dev/null)" ]; then
+    : > "$b/half-installed"
+    echo "error: Failed to download \`$(cat "$UV_CACHE_DIR/mismatch")\`" >&2
+    echo "  cause: Hash mismatch for \`$(cat "$UV_CACHE_DIR/mismatch")\`" >&2
+    echo "" >&2
+    echo "         Expected:" >&2
+    echo "           sha256:1111" >&2
+    exit 1
+  fi
+  printf '#!/bin/sh\n' > "$b/windows-mcp"
+  chmod +x "$b/windows-mcp"
+  ;;
+esac
 "#;
-        let z = make_zip(&[("uvx", b"no", true), ("uv", script, true)]);
+
+    #[cfg(unix)]
+    fn fake_uv_spec() -> DriverSpec {
+        use sha2::{Digest, Sha256};
+        let z = make_zip(&[("uvx", b"no", true), ("uv", FAKE_UV, true)]);
         let mut s = spec();
         s.uv.as_mut().unwrap().sha256 = hex::encode(Sha256::digest(&z));
         s.uv.as_mut().unwrap().url = serve_bytes(z);
+        s
+    }
+
+    #[cfg(unix)]
+    fn fake_lock(s: &DriverSpec) -> String {
+        test_lock(
+            s,
+            &format!("pywin32==312 \\\n    --hash=sha256:{H1}\nwindows-mcp==0.9.1 \\\n    --hash=sha256:{H2}\n"),
+        )
+    }
+
+    /// 真实走一遍：下载假 uv → 核对 → 解出 → `uv venv` + `uv pip install --require-hashes -r 清单` → 写标记；
+    /// 第二次直接用已装的；清单变了重新安装。
+    #[cfg(unix)]
+    #[test]
+    fn uv_install_flow_with_fake_uv() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fake_uv_spec();
+        let lock = fake_lock(&s);
         let lines = std::sync::Mutex::new(vec![]);
         let bin = with_hooks(&lines, |h| {
-            ensure_installed(
+            ensure_installed_with_lock(
                 dir.path(),
                 &s,
+                &lock,
                 &Effective::Direct,
                 "https://ghfast.top/",
                 "https://pypi.tuna.tsinghua.edu.cn/simple",
@@ -980,20 +1570,27 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
         assert!(bin.exists());
         assert_eq!(
             std::fs::read_to_string(l.marker()).unwrap(),
-            install_fingerprint(&s)
+            install_fingerprint(&s, &lock)
         );
         assert_eq!(
             std::fs::read_to_string(l.uv_dir.join(".sha256")).unwrap(),
             s.uv.as_ref().unwrap().sha256
         );
-        let args = std::fs::read_to_string(l.cache_dir.join("args.txt")).unwrap();
+        // 交给 uv 的清单就是内置的那份
         assert_eq!(
-            args.trim(),
-            "tool install --python 3.14 --exclude-newer 2026-12-30T00:00:00Z windows-mcp==0.9.1"
+            std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
+            lock
         );
+        let args = std::fs::read_to_string(l.cache_dir.join("args.txt")).unwrap();
+        let want = [
+            uv_venv_args(&s, &l).join(" "),
+            uv_install_args(&l).join(" "),
+        ];
+        assert_eq!(args.lines().collect::<Vec<_>>(), want, "{args}");
+        assert!(args.contains("--require-hashes"));
         let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
         assert!(
-            env.contains(&format!("UV_TOOL_DIR={}", l.tool_dir.display())),
+            env.contains(&format!("UV_CACHE_DIR={}", l.cache_dir.display())),
             "{env}"
         );
         assert!(env.contains("UV_PYTHON_INSTALL_MIRROR=https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"));
@@ -1002,16 +1599,20 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
             .lines()
             .any(|x| x == "UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple"));
         let got = lines.lock().unwrap().clone();
-        assert!(got.iter().any(|x| x == "Resolved 20 packages"), "{got:?}");
+        assert!(got.iter().any(|x| x == "Resolved 2 packages"), "{got:?}");
         assert!(got
             .iter()
             .any(|x| x.starts_with("stage:正在下载 uv 0.14.0")));
+        assert!(got
+            .iter()
+            .any(|x| x.starts_with("stage:正在用 uv 0.14.0") && x.contains("2 个包")));
         // 第二次：已装好，不再下载（地址改成连不上的也没关系）
         s.uv.as_mut().unwrap().url = "http://192.0.2.1:9/uv.zip".into();
         assert_eq!(
-            with_hooks(&lines, |h| ensure_installed(
+            with_hooks(&lines, |h| ensure_installed_with_lock(
                 dir.path(),
                 &s,
+                &lock,
                 &Effective::Direct,
                 "",
                 "",
@@ -1020,14 +1621,25 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
             .unwrap(),
             bin
         );
-        // 版本变了（标记对不上）：重新安装；uv 已在，不下载；代理传给 uv
-        let mut s2 = s.clone();
-        s2.exclude_newer = "2026-12-31T00:00:00Z".into();
+        // 清单变了（标记对不上）：重新安装；uv 已在，不下载；代理传给 uv
+        let lock2 = lock.replace(H1, H2);
         let proxy = "http://192.0.2.10:3128".to_string();
         with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s2, &Effective::Url(proxy.clone()), "", "", h)
+            ensure_installed_with_lock(
+                dir.path(),
+                &s,
+                &lock2,
+                &Effective::Url(proxy.clone()),
+                "",
+                "",
+                h,
+            )
         })
         .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
+            lock2
+        );
         let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
         for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
             assert!(
@@ -1038,7 +1650,59 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
         assert!(!env.contains("UV_PYTHON_INSTALL_MIRROR"));
     }
 
-    /// uv 退出码非 0：报错带最后几行输出，不写标记。
+    /// uv 报某个包哈希不符：错误写明是哪个包，驱动目录整个删掉（不留半装的 venv、不写标记）；
+    /// 之后哈希对上了能装上。
+    #[cfg(unix)]
+    #[test]
+    fn uv_hash_mismatch_names_package_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fake_uv_spec();
+        let lock = fake_lock(&s);
+        let l = UvLayout::new(dir.path(), &s);
+        std::fs::create_dir_all(&l.cache_dir).unwrap();
+        std::fs::write(l.cache_dir.join("mismatch"), "pywin32==312").unwrap();
+        let lines = std::sync::Mutex::new(vec![]);
+        let e = with_hooks(&lines, |h| {
+            ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
+        })
+        .unwrap_err();
+        assert!(e.contains("哈希") && e.contains("pywin32==312"), "{e}");
+        assert!(!l.root.exists(), "未装完的驱动目录应删掉");
+        assert!(!l.marker().exists());
+        // uv 本身已核对过，保留，重试时不用再下
+        assert!(l.uv_bin(&s).exists());
+        std::fs::write(l.cache_dir.join("mismatch"), "").unwrap();
+        let bin = with_hooks(&lines, |h| {
+            ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
+        })
+        .unwrap();
+        assert!(bin.exists());
+        assert!(!l.venv_scripts().join("half-installed").exists());
+        assert_eq!(
+            std::fs::read_to_string(l.marker()).unwrap(),
+            install_fingerprint(&s, &lock)
+        );
+    }
+
+    /// 内置清单与 drivers.toml 对不上：不下载 uv、不安装，直接报错。
+    #[test]
+    fn inconsistent_lock_refused_before_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec();
+        s.uv.as_mut().unwrap().url = "http://192.0.2.1:9/uv.zip".into();
+        let mut old = s.clone();
+        old.version = "0.9.0".into();
+        let lock = test_lock(&old, &format!("windows-mcp==0.9.0 --hash=sha256:{H1}\n"));
+        let lines = std::sync::Mutex::new(vec![]);
+        let e = with_hooks(&lines, |h| {
+            ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
+        })
+        .unwrap_err();
+        assert!(e.contains("内置锁定清单不可用"), "{e}");
+        assert!(!dir.path().join(".download").exists());
+    }
+
+    /// uv 退出码非 0：报错带最后几行输出，不写标记，不留驱动目录。
     #[cfg(unix)]
     #[test]
     fn uv_failure_reported() {
@@ -1058,6 +1722,216 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
             e.contains("uv 安装失败") && e.contains("Failed to fetch"),
             "{e}"
         );
-        assert!(!UvLayout::new(dir.path(), &s).marker().exists());
+        let l = UvLayout::new(dir.path(), &s);
+        assert!(!l.marker().exists());
+        assert!(!l.root.exists());
+    }
+
+    // ---- 真 uv：本机 PyPI 索引 + 两个测试 wheel（#2011 验收：哈希改错失败且无残留，改回能装上）----
+
+    /// 测试 wheel（纯 Python，py3-none-any）。`script` 为真时带控制台入口 `<name>`。
+    fn make_wheel(name: &str, deps: &[&str], script: bool) -> (String, Vec<u8>) {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let di = format!("{name}-1.0.0.dist-info");
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            (
+                format!("{name}/__init__.py"),
+                b"def main():\n    print('lock-ok')\n".to_vec(),
+            ),
+            (
+                format!("{di}/METADATA"),
+                format!(
+                    "Metadata-Version: 2.1\nName: {name}\nVersion: 1.0.0\n{}",
+                    deps.iter()
+                        .map(|d| format!("Requires-Dist: {d}\n"))
+                        .collect::<String>()
+                )
+                .into_bytes(),
+            ),
+            (
+                format!("{di}/WHEEL"),
+                b"Wheel-Version: 1.0\nGenerator: loki-cua-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+                    .to_vec(),
+            ),
+        ];
+        if script {
+            files.push((
+                format!("{di}/entry_points.txt"),
+                format!("[console_scripts]\n{name} = {name}:main\n").into_bytes(),
+            ));
+        }
+        let mut record = String::new();
+        for (n, d) in &files {
+            let h = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(d));
+            record.push_str(&format!("{n},sha256={h},{}\n", d.len()));
+        }
+        record.push_str(&format!("{di}/RECORD,,\n"));
+        files.push((format!("{di}/RECORD"), record.into_bytes()));
+        let refs: Vec<(&str, &[u8], bool)> = files
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice(), true))
+            .collect();
+        (format!("{name}-1.0.0-py3-none-any.whl"), make_zip(&refs))
+    }
+
+    /// 本机 PyPI 简单索引：`/simple/<包>/` 和 `/files/<文件>`，支持 GET / HEAD。返回索引地址。
+    /// `html` 为假时给 PEP 691 JSON（带 `upload-time`，如 PyPI、清华镜像）；
+    /// 为真时给 PEP 503 HTML（只有链接和 `#sha256=`，没有上传时间，如阿里云、腾讯云镜像）。
+    fn serve_index(wheels: Vec<(String, Vec<u8>)>, html: bool) -> String {
+        use sha2::{Digest, Sha256};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req = String::new();
+                let _ = r.read_line(&mut req);
+                let mut line = String::new();
+                while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let mut parts = req.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let (status, ctype, body) = if let Some(rest) = path.strip_prefix("/simple/") {
+                    let pkg = rest.trim_end_matches('/');
+                    match wheels
+                        .iter()
+                        .find(|(f, _)| f.starts_with(&format!("{pkg}-")))
+                    {
+                        Some((f, d)) if html => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<!DOCTYPE html>\n<html><body>\n<a href=\"/files/{f}#sha256={}\">{f}</a><br/>\n</body></html>\n",
+                                hex::encode(Sha256::digest(d))
+                            )
+                            .into_bytes(),
+                        ),
+                        Some((f, d)) => (
+                            "200 OK",
+                            "application/vnd.pypi.simple.v1+json",
+                            serde_json::json!({
+                                "meta": {"api-version": "1.1"},
+                                "name": pkg,
+                                "files": [{
+                                    "filename": f,
+                                    "url": format!("/files/{f}"),
+                                    "hashes": {"sha256": hex::encode(Sha256::digest(d))},
+                                    "upload-time": "2026-01-01T00:00:00Z"
+                                }]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        None => ("404 Not Found", "text/plain", b"no".to_vec()),
+                    }
+                } else if let Some(f) = path.strip_prefix("/files/") {
+                    match wheels.iter().find(|(n, _)| n == f) {
+                        Some((_, d)) => ("200 OK", "application/octet-stream", d.clone()),
+                        None => ("404 Not Found", "text/plain", b"no".to_vec()),
+                    }
+                } else {
+                    ("404 Not Found", "text/plain", b"no".to_vec())
+                };
+                let mut s = s;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                if method != "HEAD" {
+                    let _ = s.write_all(&body);
+                }
+            }
+        });
+        format!("http://{addr}/simple")
+    }
+
+    /// 用真 uv 按锁定清单装：清单里依赖的哈希改错 → 失败、错误写明那个包和哈希前几位、驱动目录不残留；
+    /// 改回正确的清单 → 装上，入口程序能跑。JSON 索引（带上传时间）和 HTML 索引（没有上传时间，M1）各跑一遍。
+    /// uv 由 `LOKI_CUA_TEST_UV` 给，Python 由 `LOKI_CUA_TEST_PYTHON` 给（CI 三端都设，没设时 CI 下直接失败）。
+    #[test]
+    fn real_uv_lock_hash_mismatch_then_ok() {
+        let (Ok(uv), Ok(py)) = (
+            std::env::var("LOKI_CUA_TEST_UV"),
+            std::env::var("LOKI_CUA_TEST_PYTHON"),
+        ) else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI 里必须设 LOKI_CUA_TEST_UV / LOKI_CUA_TEST_PYTHON"
+            );
+            eprintln!("本机没设 LOKI_CUA_TEST_UV / LOKI_CUA_TEST_PYTHON，不跑真 uv 测试");
+            return;
+        };
+        real_uv_round(&uv, &py, false);
+        real_uv_round(&uv, &py, true);
+    }
+
+    fn real_uv_round(uv: &str, py: &str, html: bool) {
+        use sha2::{Digest, Sha256};
+        let app = make_wheel("lokilockapp", &["lokilockdep==1.0.0"], true);
+        let dep = make_wheel("lokilockdep", &[], false);
+        let h = |d: &[u8]| hex::encode(Sha256::digest(d));
+        let index = serve_index(vec![app.clone(), dep.clone()], html);
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec();
+        s.driver = "lokilockapp".into();
+        s.package = "lokilockapp".into();
+        s.version = "1.0.0".into();
+        s.bin = "lokilockapp".into();
+        s.python = py.to_string();
+        let good = test_lock(
+            &s,
+            &format!(
+                "lokilockapp==1.0.0 \\\n    --hash=sha256:{}\nlokilockdep==1.0.0 \\\n    --hash=sha256:{}\n",
+                h(&app.1),
+                h(&dep.1)
+            ),
+        );
+        let bad = good.replace(&h(&dep.1), H1);
+        let layout = UvLayout::new(dir.path(), &s);
+        let env = uv_env(
+            &layout,
+            &Effective::Direct,
+            "",
+            &index,
+            &std::env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .collect::<Vec<_>>(),
+        );
+        let lines = std::sync::Mutex::new(vec![]);
+        let e = with_hooks(&lines, |hk| {
+            install_locked(Path::new(uv), &layout, &s, &bad, &env, hk)
+        })
+        .unwrap_err();
+        // 错误里有包名，以及清单里的和实际下载到的哈希前几位（S2）
+        let want = format!(
+            "lokilockdep==1.0.0（清单 sha256:{}…，实际 sha256:{}…）",
+            &H1[..12],
+            &h(&dep.1)[..12]
+        );
+        assert!(
+            e.contains("哈希") && e.contains(&want),
+            "html={html}: {e}\n{:?}",
+            lines.lock().unwrap()
+        );
+        assert!(!layout.root.exists(), "哈希不符后不应留下驱动目录");
+        assert!(!layout.marker().exists());
+        let bin = with_hooks(&lines, |hk| {
+            install_locked(Path::new(uv), &layout, &s, &good, &env, hk)
+        })
+        .unwrap_or_else(|e| panic!("html={html}: {e}\n{:?}", lines.lock().unwrap()));
+        assert_eq!(bin, layout.driver_bin(&s));
+        assert_eq!(
+            std::fs::read_to_string(layout.marker()).unwrap(),
+            install_fingerprint(&s, &good)
+        );
+        let out = std::process::Command::new(&bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "lock-ok");
     }
 }

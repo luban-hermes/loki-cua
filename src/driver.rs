@@ -38,7 +38,7 @@ pub fn current_platform() -> &'static str {
 pub struct DriverSpec {
     pub driver: String,
     /// 安装方式：`release`（默认，下载 GitHub Release 的 tar.gz 解出可执行文件）或
-    /// `uv-tool`（Windows-MCP：先下 uv，再 `uv tool install <package>==<version>`）。
+    /// `uv-tool`（Windows-MCP：先下 uv，再按内置哈希锁定清单 `uv venv` + `uv pip install --require-hashes`，见 `drivers::windows`）。
     #[serde(default)]
     pub installer: String,
     #[serde(default)]
