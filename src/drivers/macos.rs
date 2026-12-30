@@ -7,7 +7,10 @@
 //!   `/usr/bin/open -n -g <drivers/…/CuaDriver.app> --args serve --socket <私有 socket> --pid-file <私有 pid 文件>`，
 //!   驱动命令是 `cua-driver mcp --socket <同一 socket>`；socket、pid 文件在 `<数据目录>/drivers/run/`（0700）。
 //!   启动前核对 socket 上的 daemon 是插件那份（pid 文件里的进程的可执行文件就是包内 `cua-driver`），
-//!   不是就先停掉再拉；插件停止、驱动重启时 `cua-driver stop --socket …`，不行按 pid 结束。
+//!   不是就先停掉再拉；插件停止、驱动重启时 `cua-driver stop --socket … [--expected-pid <pid>]`，不行按 pid 结束
+//!   （按 pid 结束前每次都再核对一遍归属）。
+//!   `ensure` 和 `stop` 用同一把锁串行执行；插件停止（[`Daemon::shutdown`]）会让进行中的 `ensure`
+//!   在拉起的 daemon 一出现就停掉它，之后的 `ensure` 一律拒绝（#2014 R2-S1）。
 //!   daemon 经 LaunchServices 以 `CuaDriver.app` 身份运行，授权记在 `com.trycua.driver` 上，
 //!   和用户自己装的 Cua Driver（`/Applications`、默认 socket）互不相干。
 //! - 设置页的授权部分：
@@ -20,6 +23,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 读授权状态用的 MCP 工具与参数（只读，不弹系统授权框）。
@@ -211,7 +216,19 @@ pub struct Daemon {
     pub wait: Duration,
     /// 查进程的可执行文件（测试可替换）
     pub exe_of: fn(i32) -> Option<PathBuf>,
+    /// `ensure` / `stop` 串行用的锁和「插件正在停止」标记（克隆出来的副本共用）
+    gate: Arc<Gate>,
 }
+
+#[derive(Debug, Default)]
+struct Gate {
+    lock: Mutex<()>,
+    /// [`Daemon::shutdown`] 之后为真：进行中的 `ensure` 尽快停掉拉起的 daemon，之后的 `ensure` 直接拒绝
+    closed: AtomicBool,
+}
+
+/// 插件已在停止时 `ensure` 返回的错误。
+pub const SHUTTING_DOWN: &str = "插件正在停止，不再拉起 daemon";
 
 impl Daemon {
     pub fn new(
@@ -230,7 +247,16 @@ impl Daemon {
             launcher: Launcher::Open,
             wait: Duration::from_secs(15),
             exe_of: pid_exe,
+            gate: Arc::default(),
         }
+    }
+
+    fn closed(&self) -> bool {
+        self.gate.closed.load(Ordering::SeqCst)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 拉起 daemon 的命令（程序，参数）。
@@ -244,16 +270,19 @@ impl Daemon {
         }
     }
 
-    /// 结束 daemon 的命令：`cua-driver stop --socket <私有 socket>`。
-    pub fn stop_command(&self) -> (PathBuf, Vec<String>) {
-        (
-            self.bin.clone(),
-            vec![
-                "stop".into(),
-                "--socket".into(),
-                self.paths.socket.display().to_string(),
-            ],
-        )
+    /// 结束 daemon 的命令：`cua-driver stop --socket <私有 socket>`；知道插件那份的 pid 时加
+    /// `--expected-pid <pid>`（上游 0.89.0 起支持：只在 socket 上的 daemon 就是这个 pid 时才停）。
+    pub fn stop_command(&self, expected_pid: Option<i32>) -> (PathBuf, Vec<String>) {
+        let mut a = vec![
+            "stop".into(),
+            "--socket".into(),
+            self.paths.socket.display().to_string(),
+        ];
+        if let Some(pid) = expected_pid {
+            a.push("--expected-pid".into());
+            a.push(pid.to_string());
+        }
+        (self.bin.clone(), a)
     }
 
     /// socket 上有没有 daemon 在监听。
@@ -297,7 +326,13 @@ impl Daemon {
     }
 
     /// 确保私有 socket 上运行的是插件这份 daemon：是就沿用；不是就先停掉；没有就拉起并等它就绪。
+    /// 和 [`Daemon::stop`] 串行；插件已在停止时返回 [`SHUTTING_DOWN`]，等待就绪期间插件开始停止的，
+    /// 等拉起的 daemon 一出现（写了 pid 文件或开始监听）就停掉它再返回错误。
     pub fn ensure(&self, log: &dyn Fn(&str)) -> Result<(), String> {
+        let _g = self.lock();
+        if self.closed() {
+            return Err(SHUTTING_DOWN.into());
+        }
         let sock_len = self.paths.socket.as_os_str().len();
         if sock_len > MAX_SOCKET_PATH {
             return Err(format!(
@@ -320,7 +355,7 @@ impl Daemon {
                 return Ok(());
             }
             log("私有 socket 上的 daemon 不是插件这份，先停掉");
-            self.stop()?;
+            self.stop_locked()?;
         }
         // 没有 daemon 在监听：清掉上次留下的 socket、pid 文件
         let _ = std::fs::remove_file(&self.paths.socket);
@@ -345,6 +380,16 @@ impl Daemon {
         }
         let deadline = Instant::now() + self.wait;
         loop {
+            if self.closed() {
+                // 插件开始停止：daemon 是独立进程、不随插件退出，等它一出现就停掉（最多等到就绪上限）
+                while !self.listening() && self.owned_pid().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let r = self.stop_locked();
+                log("插件正在停止，已停掉刚拉起的 daemon");
+                r?;
+                return Err(SHUTTING_DOWN.into());
+            }
             if self.listening() && self.owned_pid().is_some() {
                 log(&format!(
                     "daemon 已就绪（pid {}，socket {}）",
@@ -359,7 +404,7 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(100));
         }
         let listening = self.listening();
-        let _ = self.stop();
+        let _ = self.stop_locked();
         let tail = self.log_tail();
         Err(format!(
             "daemon 在 {} 秒内没有就绪（socket {}：{}）{}",
@@ -378,11 +423,25 @@ impl Daemon {
         ))
     }
 
-    /// 结束私有 socket 上的 daemon：先 `cua-driver stop --socket`，不行再按 pid（只结束插件自己那份）。
+    /// 插件停止：之后不再拉起 daemon，进行中的 [`Daemon::ensure`] 停掉它拉起的那份，然后结束 daemon。
+    /// 返回时私有 socket 上没有插件的 daemon、`run/` 下没有 pid 文件（除非结束不了，此时返回错误）。
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.gate.closed.store(true, Ordering::SeqCst);
+        self.stop()
+    }
+
+    /// 结束私有 socket 上的 daemon（驱动重启时用；等进行中的 `ensure` 结束后再停）。
     pub fn stop(&self) -> Result<(), String> {
+        let _g = self.lock();
+        self.stop_locked()
+    }
+
+    /// 先 `cua-driver stop --socket …`（知道 pid 时带 `--expected-pid`），不行再按 pid（只结束插件自己那份）。
+    /// 调用方持有 `gate.lock`。
+    fn stop_locked(&self) -> Result<(), String> {
         let owned = self.owned_pid();
         if self.listening() {
-            let (prog, args) = self.stop_command();
+            let (prog, args) = self.stop_command(owned);
             if let Ok(mut c) = std::process::Command::new(&prog)
                 .args(&args)
                 .stdin(std::process::Stdio::null())
@@ -417,7 +476,8 @@ impl Daemon {
                 while alive(pid) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if alive(pid) {
+                // SIGKILL 前再核对一次归属（2 秒里 pid 可能已被复用）
+                if alive(pid) && self.owned_pid() == Some(pid) {
                     signal(pid, true);
                 }
             }
@@ -645,7 +705,7 @@ mod tests {
         let (prog, la) = d.launch_command();
         assert_eq!(prog, Path::new("/usr/bin/open"));
         assert_eq!(la, a);
-        let (prog, sa) = d.stop_command();
+        let (prog, sa) = d.stop_command(None);
         assert_eq!(prog, app.join("Contents/MacOS/cua-driver"));
         assert_eq!(
             sa,
@@ -653,6 +713,18 @@ mod tests {
                 "stop",
                 "--socket",
                 "/U/a/loki-cua/drivers/run/cua-driver.sock"
+            ]
+        );
+        // 知道插件那份的 pid：只停这个 pid（上游 `--expected-pid`，R2-S4）
+        let (_, sa) = d.stop_command(Some(4242));
+        assert_eq!(
+            sa,
+            [
+                "stop",
+                "--socket",
+                "/U/a/loki-cua/drivers/run/cua-driver.sock",
+                "--expected-pid",
+                "4242"
             ]
         );
     }
@@ -703,32 +775,44 @@ mod tests {
 
         const FAKE: &str = r#"#!/bin/sh
 cmd="$1"; shift
-sock=""; pidf=""
+sock=""; pidf=""; exp=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --socket) sock="$2"; shift 2 ;;
     --pid-file) pidf="$2"; shift 2 ;;
+    --expected-pid) exp="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-calls="$(dirname "$0")/calls.txt"
+dir="$(dirname "$0")"
+calls="$dir/calls.txt"
 case "$cmd" in
   serve)
     echo "serve $sock $pidf" >> "$calls"
     [ -n "$FAIL_SERVE" ] && exit 3
+    # SERVE_DELAY：daemon 过这么多秒才写 pid 文件、开始监听（模拟首次 TCC 等启动慢）
+    # IGNORE_TERM：daemon 不理 SIGTERM（只能 SIGKILL）
     nohup python3 -c '
-import socket, os, sys
+import socket, os, sys, time, signal
+open(sys.argv[3], "w").write(str(os.getpid()))
+if os.environ.get("IGNORE_TERM"): signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(float(os.environ.get("SERVE_DELAY") or 0))
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
 open(sys.argv[1] + ".daemonpid", "w").write(str(os.getpid()))
 open(sys.argv[2], "w").write(str(os.getpid()))
 while True:
     c, _ = s.accept(); c.close()
-' "$sock" "$pidf" >/dev/null 2>&1 &
+' "$sock" "$pidf" "$dir/launched.pid" >/dev/null 2>&1 &
     exit 0 ;;
   stop)
-    echo "stop $sock" >> "$calls"
-    [ -f "$sock.daemonpid" ] && kill "$(cat "$sock.daemonpid")"
-    rm -f "$sock.daemonpid"
+    echo "stop $sock $exp" >> "$calls"
+    # 有 fail_stop 文件时 stop 子命令失败（只能按 pid 结束）
+    [ -f "$dir/fail_stop" ] && exit 1
+    # 上游 --expected-pid：socket 上的 daemon 不是这个 pid 就不停
+    if [ -f "$sock.daemonpid" ]; then
+      d="$(cat "$sock.daemonpid")"
+      if [ -z "$exp" ] || [ "$exp" = "$d" ]; then kill "$d"; rm -f "$sock.daemonpid"; fi
+    fi
     exit 0 ;;
 esac
 exit 2
@@ -758,6 +842,34 @@ exit 2
             d.wait = Duration::from_secs(10);
             FAKE_EXE.with(|f| *f.borrow_mut() = Some(bin));
             d
+        }
+
+        /// 最近一次拉起的 daemon 进程（写 pid 文件之前就记下）
+        fn launched(dir: &Path) -> Option<i32> {
+            std::fs::read_to_string(dir.join("launched.pid"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+
+        fn raw_calls(dir: &Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("calls.txt"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// `run/` 下的 pid 文件（`*.pid`）
+        fn pid_files(d: &Daemon) -> Vec<PathBuf> {
+            std::fs::read_dir(&d.paths.dir)
+                .map(|r| {
+                    r.filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.extension().is_some_and(|x| x == "pid"))
+                        .collect()
+                })
+                .unwrap_or_default()
         }
 
         fn calls(dir: &Path) -> Vec<String> {
@@ -793,6 +905,9 @@ exit 2
             assert!(!d.listening());
             assert!(!d.paths.pid_file.exists());
             assert_eq!(calls(dir.path()), ["serve", "stop"]);
+            // 知道 pid：stop 带 --expected-pid（R2-S4）
+            let stop_line = &raw_calls(dir.path())[1];
+            assert!(stop_line.ends_with(&format!(" {pid}")), "{stop_line}");
             assert!(!alive(pid), "daemon {pid} 应已结束");
             // 没有 daemon 时 stop 不报错、不发 stop
             d.stop().unwrap();
@@ -817,6 +932,112 @@ exit 2
             // 先停掉旧的、拉起新的，核对不过又停掉：最后 socket 上没有 daemon
             assert_eq!(calls(dir.path()), ["serve", "stop", "serve", "stop"]);
             assert!(!d.listening());
+        }
+
+        /// R2-S1：`ensure` 正在等 daemon 就绪时插件停止，最后没有 daemon、`run/` 下没有 pid 文件，
+        /// 之后的 `ensure` 不再拉起。
+        #[test]
+        fn shutdown_during_ensure_leaves_no_daemon() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = setup(dir.path());
+            d.env.insert("SERVE_DELAY".into(), "1.5".into());
+            let d = Arc::new(d);
+            let bin = d.bin.clone();
+            let d2 = d.clone();
+            let t = std::thread::spawn(move || {
+                FAKE_EXE.with(|f| *f.borrow_mut() = Some(bin));
+                d2.ensure(&|_| {})
+            });
+            // 等 ensure 拉起 daemon、进入等待就绪（daemon 进程已在，还没写 pid 文件、没监听）
+            let t0 = Instant::now();
+            while launched(dir.path()).is_none() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "daemon 没有拉起");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!d.listening());
+            assert!(!d.paths.pid_file.exists());
+            let pid = launched(dir.path()).unwrap();
+            d.shutdown().unwrap();
+            let r = t.join().unwrap();
+            assert_eq!(r.unwrap_err(), SHUTTING_DOWN);
+            assert!(!d.listening());
+            assert!(pid_files(&d).is_empty(), "{:?}", pid_files(&d));
+            let t0 = Instant::now();
+            while alive(pid) && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive(pid), "daemon {pid} 停止后仍在运行");
+            // 停止之后不再拉起
+            assert_eq!(d.ensure(&|_| {}).unwrap_err(), SHUTTING_DOWN);
+            assert_eq!(
+                calls(dir.path()).iter().filter(|c| *c == "serve").count(),
+                1
+            );
+            assert!(pid_files(&d).is_empty());
+        }
+
+        /// 插件停止发生在 `ensure` 拿到锁之前：不拉起 daemon。驱动重启用的 `stop` 不影响之后的 `ensure`。
+        #[test]
+        fn shutdown_before_ensure_and_restart_stop() {
+            let dir = tempfile::tempdir().unwrap();
+            let d = setup(dir.path());
+            d.ensure(&|_| {}).unwrap();
+            d.stop().unwrap();
+            // 驱动重启：stop 之后还能再拉起
+            d.ensure(&|_| {}).unwrap();
+            assert_eq!(calls(dir.path()), ["serve", "stop", "serve"]);
+            let pid = d.owned_pid().unwrap();
+            // 克隆出来的副本共用「正在停止」标记
+            d.clone().shutdown().unwrap();
+            assert!(!alive(pid));
+            assert_eq!(d.ensure(&|_| {}).unwrap_err(), SHUTTING_DOWN);
+            assert_eq!(calls(dir.path()), ["serve", "stop", "serve", "stop"]);
+            assert!(pid_files(&d).is_empty());
+            assert!(!d.listening());
+        }
+
+        thread_local! {
+            /// 第几次查可执行文件之后改口说「不是插件那份」（模拟 pid 被复用）
+            static FLIP_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+        }
+
+        fn flipping_exe_of(pid: i32) -> Option<PathBuf> {
+            let n = FLIP_AFTER.with(|c| {
+                let n = c.get();
+                c.set(n.saturating_sub(1));
+                n
+            });
+            if n == 0 {
+                Some(PathBuf::from("/usr/bin/somebody-else"))
+            } else {
+                fake_exe_of(pid)
+            }
+        }
+
+        /// R2-S4：daemon 不理 `stop` 和 SIGTERM 时按 SIGKILL 结束；SIGKILL 前归属变了（pid 被复用）就不杀。
+        #[test]
+        fn sigkill_rechecks_owner() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = setup(dir.path());
+            d.env.insert("IGNORE_TERM".into(), "1".into());
+            d.ensure(&|_| {}).unwrap();
+            let pid = d.owned_pid().unwrap();
+            // 让 `stop` 子命令失败：只能按 pid 结束
+            std::fs::write(dir.path().join("fail_stop"), "").unwrap();
+            // 归属一直对得上：SIGTERM 不理，SIGKILL 结束
+            d.stop().unwrap();
+            assert!(!alive(pid));
+            assert!(pid_files(&d).is_empty());
+
+            d.ensure(&|_| {}).unwrap();
+            let pid = d.owned_pid().unwrap();
+            // stop 里第 1 次（开头）、第 2 次（SIGTERM 前）核对都是插件那份，第 3 次（SIGKILL 前）不是了
+            d.exe_of = flipping_exe_of;
+            FLIP_AFTER.with(|c| c.set(2));
+            let e = d.stop().unwrap_err();
+            assert!(e.contains("结束不了"), "{e}");
+            assert!(alive(pid), "归属变了不应 SIGKILL");
+            signal(pid, true);
         }
 
         #[test]

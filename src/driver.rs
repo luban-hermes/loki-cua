@@ -540,7 +540,7 @@ impl DriverManager {
             return;
         }
         let (bin, args, env) = if let Some(o) = &self.opts.override_cmd {
-            (o.0.clone(), o.1.clone(), BTreeMap::new())
+            (o.0.clone(), o.1.clone(), DriverEnv::default())
         } else {
             let Some(spec) = self.spec.clone().filter(|s| s.downloadable()) else {
                 crate::log_warn!("本版本尚未接入 {} 的驱动", current_platform());
@@ -553,13 +553,21 @@ impl DriverManager {
             match res {
                 Ok(Ok(bin)) => {
                     let s = self.spec.clone().unwrap_or_default();
+                    let env = driver_env(&s);
                     match &s.daemon {
                         Some(d) => {
                             let (daemon, args) = self.daemon_for(&s, d, &bin);
-                            *self.daemon.lock().unwrap() = Some(Arc::new(daemon));
-                            (bin, args, s.env)
+                            // 和 stop() 用同一把锁：stop 已经开始就不再登记 daemon（否则 stop 看不到它，R2-S1）
+                            let mut g = self.daemon.lock().unwrap();
+                            if self.shutting_down.load(Ordering::SeqCst) {
+                                drop(g);
+                                self.set_phase(Phase::Stopped);
+                                return;
+                            }
+                            *g = Some(Arc::new(daemon));
+                            (bin, args, env)
                         }
-                        None => (bin, s.args, s.env),
+                        None => (bin, s.args, env),
                     }
                 }
                 Ok(Err(e)) => {
@@ -672,7 +680,11 @@ impl DriverManager {
         let Some(d) = self.current_daemon() else {
             return;
         };
-        match tokio::task::spawn_blocking(move || d.stop()).await {
+        self.finish_daemon_stop(tokio::task::spawn_blocking(move || d.stop()).await);
+    }
+
+    fn finish_daemon_stop(&self, r: Result<Result<(), String>, tokio::task::JoinError>) {
+        match r {
             Ok(Ok(())) => crate::log_info!("Cua Driver daemon 已结束"),
             Ok(Err(e)) => crate::log_warn!("{e}"),
             Err(e) => crate::log_warn!("结束 daemon 失败：{e}"),
@@ -736,12 +748,7 @@ impl DriverManager {
     }
 
     /// 启动驱动并看护：退出后重启一次，再退出就不可用。
-    async fn supervise(
-        self: Arc<Self>,
-        bin: PathBuf,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-    ) {
+    async fn supervise(self: Arc<Self>, bin: PathBuf, args: Vec<String>, env: DriverEnv) {
         let mut starts = 0u32;
         loop {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -838,11 +845,11 @@ impl DriverManager {
         self: &Arc<Self>,
         bin: &Path,
         args: &[String],
-        env: &BTreeMap<String, String>,
+        env: &DriverEnv,
     ) -> Result<(Child, oneshot::Receiver<()>), String> {
         let mut cmd = Command::new(bin);
+        env.apply(cmd.as_std_mut());
         cmd.args(args)
-            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1019,7 +1026,12 @@ impl DriverManager {
 
     /// 停止驱动（/shutdown、退出时）。等驱动进程结束最多 3 秒。
     pub async fn stop(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        // 和 run() 登记 daemon 用同一把锁：要么这里拿到 daemon，要么 run() 看到正在停止、不再登记
+        let daemon = {
+            let g = self.daemon.lock().unwrap();
+            self.shutting_down.store(true, Ordering::SeqCst);
+            g.clone()
+        };
         let had = {
             let mut g = self.inner.lock().unwrap();
             let k = g.kill.take();
@@ -1037,10 +1049,47 @@ impl DriverManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        // 插件私有的 daemon 不是驱动进程的子进程，要单独结束
-        self.stop_daemon().await;
+        // 插件私有的 daemon 不是驱动进程的子进程，要单独结束。shutdown 会等进行中的 ensure：
+        // 驱动还在 Starting（daemon 拉起了、没就绪）时，等它一出现就停掉（R2-S1）
+        if let Some(d) = daemon {
+            self.finish_daemon_stop(tokio::task::spawn_blocking(move || d.shutdown()).await);
+        }
         self.set_phase(Phase::Stopped);
     }
+}
+
+/// 启动驱动进程时的环境变量：先删 `remove`，再设 `set`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverEnv {
+    pub remove: Vec<String>,
+    pub set: BTreeMap<String, String>,
+}
+
+impl DriverEnv {
+    pub fn apply(&self, cmd: &mut std::process::Command) {
+        for k in &self.remove {
+            cmd.env_remove(k);
+        }
+        cmd.envs(&self.set);
+    }
+}
+
+/// Windows-MCP 运行时不继承的 Python 环境变量（GIS、科研软件常全局设置，会让 uv 管理的 Python 3.14
+/// 起不来或加载用户目录里的模块，R2-S5）。
+pub const PYTHON_ENV_REMOVE: [&str; 2] = ["PYTHONHOME", "PYTHONPATH"];
+
+/// 驱动进程的环境变量：`drivers.toml` 的 `env`；`uv-tool`（Windows-MCP）另外删掉
+/// [`PYTHON_ENV_REMOVE`]、设 `PYTHONNOUSERSITE=1`（不加载用户 site-packages）。
+pub fn driver_env(spec: &DriverSpec) -> DriverEnv {
+    let mut e = DriverEnv {
+        remove: vec![],
+        set: spec.env.clone(),
+    };
+    if spec.is_uv_tool() {
+        e.remove = PYTHON_ENV_REMOVE.iter().map(|s| s.to_string()).collect();
+        e.set.insert("PYTHONNOUSERSITE".into(), "1".into());
+    }
+    e
 }
 
 /// Windows 上补 `.exe`。
@@ -1264,6 +1313,66 @@ mod tests {
         assert!(open.contains(&daemon.app.display().to_string()));
         assert!(!open.iter().any(|a| a.starts_with("/Applications")));
         assert!(sock.len() <= crate::drivers::macos::MAX_SOCKET_PATH);
+    }
+
+    /// R2-S5：Windows-MCP（uv-tool）启动时删掉 PYTHONHOME / PYTHONPATH、设 PYTHONNOUSERSITE=1，
+    /// 保留 drivers.toml 的 env；其他驱动不动。
+    #[test]
+    fn windows_driver_env_drops_user_python_vars() {
+        let all = parse_drivers(DRIVERS_TOML).unwrap();
+        let win = &all["windows-x64"];
+        let e = driver_env(win);
+        assert_eq!(e.remove, ["PYTHONHOME", "PYTHONPATH"]);
+        assert_eq!(e.set["PYTHONNOUSERSITE"], "1");
+        assert_eq!(e.set["ANONYMIZED_TELEMETRY"], "false");
+        // 实际作用到命令上：先删后设，删的两项是「去掉」而不是设成空
+        let mut cmd = std::process::Command::new("windows-mcp");
+        cmd.env("PYTHONHOME", "C:\\OSGeo4W\\apps\\Python312")
+            .env("PYTHONPATH", "C:\\Users\\u\\lib");
+        e.apply(&mut cmd);
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(envs["PYTHONHOME"], None);
+        assert_eq!(envs["PYTHONPATH"], None);
+        assert_eq!(envs["PYTHONNOUSERSITE"].as_deref(), Some("1"));
+        assert_eq!(envs["ANONYMIZED_TELEMETRY"].as_deref(), Some("false"));
+        // 其他驱动：只有 drivers.toml 的 env
+        for k in ["linux-x64", "macos-arm64"] {
+            let e = driver_env(&all[k]);
+            assert!(e.remove.is_empty(), "{k}");
+            assert!(!e.set.contains_key("PYTHONNOUSERSITE"), "{k}");
+            assert_eq!(e.set, all[k].env, "{k}");
+        }
+    }
+
+    /// R2-S5：驱动子进程里确实看不到用户的 PYTHONHOME / PYTHONPATH。
+    #[cfg(unix)]
+    #[test]
+    fn driver_env_reaches_child() {
+        let e = driver_env(&DriverSpec {
+            installer: INSTALLER_UV_TOOL.into(),
+            ..Default::default()
+        });
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo \"H=${PYTHONHOME-unset} P=${PYTHONPATH-unset} N=$PYTHONNOUSERSITE\"",
+        ])
+        .env("PYTHONHOME", "/opt/gis/python")
+        .env("PYTHONPATH", "/home/u/lib");
+        e.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "H=unset P=unset N=1"
+        );
     }
 
     #[test]

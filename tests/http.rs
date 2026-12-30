@@ -1177,6 +1177,28 @@ async fn proxy_and_listen_settings() {
         assert_eq!(r.status, 422, "{bad}");
         assert!(r.body.contains("invalid_pypi_mirror"), "{}", r.body);
     }
+    // 带账号的地址（R2-S2）：422「不支持带账号的 PyPI 镜像地址」，不写进配置、设置页不回显
+    let r = s
+        .api(
+            "PUT",
+            "/proxy",
+            Some(json!({"mode": "none", "pypi_mirror": "https://user:s3cret@192.0.2.10/simple"})),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(r.body.contains("invalid_pypi_mirror"), "{}", r.body);
+    assert!(
+        r.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("不支持带账号的 PyPI 镜像地址"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("s3cret"), "{}", r.body);
+    let st = s.api("GET", "/state", None).await;
+    assert!(!st.body.contains("s3cret"), "{}", st.body);
+    assert_eq!(st.json()["proxy"]["pypi_mirror"], "");
     let r = s
         .api(
             "PUT",

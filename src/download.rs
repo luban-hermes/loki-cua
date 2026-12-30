@@ -15,9 +15,21 @@ pub fn validate_mirror(m: &str) -> Result<(), String> {
     Err("GitHub 下载镜像前缀要以 https:// 开头，如 https://ghfast.top/".into())
 }
 
-/// PyPI 镜像（简单索引地址）：要以 https:// 开头、不能有空白。
+/// 带账号的 PyPI 镜像地址被拒绝时的提示（#2014 R2-S2，项目经理定：拒绝，不做打码沿用）。
+pub const PYPI_MIRROR_USERINFO: &str =
+    "不支持带账号的 PyPI 镜像地址：私有索引请用不带账号的地址，或经本机代理访问";
+
+/// PyPI 镜像（简单索引地址）：要以 https:// 开头、不能有空白、不能带账号（`https://user:token@host/…`，
+/// 否则账号会原样出现在设置页和日志里）。
 pub fn validate_pypi_mirror(m: &str) -> Result<(), String> {
     let m = m.trim();
+    if let Some(rest) = m.strip_prefix("https://") {
+        // 主机部分（到第一个 / ? # 为止）里有 @ 就是带了 userinfo
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(PYPI_MIRROR_USERINFO.into());
+        }
+    }
     if m.starts_with("https://")
         && m.len() > "https://".len()
         && !m.chars().any(|c| c.is_whitespace())
@@ -148,6 +160,37 @@ pub fn extract_tar_gz(archive: &Path, dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2-S2：带账号的地址一律拒绝；@ 只出现在路径里的不算。
+    #[test]
+    fn pypi_mirror_rejects_userinfo() {
+        for bad in [
+            "https://user:token@192.0.2.10/simple",
+            "https://token@192.0.2.10/simple",
+            "https://user:@192.0.2.10:8443/simple/",
+            " https://u:p@127.0.0.1:3141/root/pypi/+simple/ ",
+            "https://u:p@192.0.2.10",
+            "https://u:p@192.0.2.10?x=1",
+        ] {
+            assert_eq!(
+                validate_pypi_mirror(bad).unwrap_err(),
+                PYPI_MIRROR_USERINFO,
+                "{bad}"
+            );
+        }
+        assert!(PYPI_MIRROR_USERINFO.contains("不支持带账号的 PyPI 镜像地址"));
+        for ok in [
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://192.0.2.10:8443/simple/",
+            "https://127.0.0.1:3141/root/pypi/+simple/",
+            "https://192.0.2.10/simple/@scope/",
+        ] {
+            assert!(validate_pypi_mirror(ok).is_ok(), "{ok}");
+        }
+        // 原有规则不变
+        assert!(validate_pypi_mirror("http://192.0.2.10/simple").is_err());
+        assert!(validate_pypi_mirror("https://").is_err());
+    }
 
     #[test]
     fn mirror_only_for_github() {
