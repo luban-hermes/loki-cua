@@ -1413,11 +1413,14 @@ mod tests {
     }
 
     /// 测试停点：看护任务走到同名检查点时停住，测试确认到达后放行。
+    /// 目前只有 unix 上的用例用它（假驱动用 python3），Windows 上不算未使用。
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) struct Hold {
         pub(super) reached: tokio::sync::Semaphore,
         pub(super) release: tokio::sync::Semaphore,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl DriverManager {
         fn hold(&self, name: &'static str) -> Arc<Hold> {
             let h = Arc::new(Hold {
@@ -1429,6 +1432,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl Hold {
         async fn reached(&self, what: &str) {
             tokio::time::timeout(Duration::from_secs(20), self.reached.acquire())
