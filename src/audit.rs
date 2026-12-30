@@ -160,10 +160,8 @@ impl Audit {
             let Ok(d) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else {
                 continue;
             };
-            if d < oldest_kept {
-                if std::fs::remove_file(e.path()).is_ok() {
-                    removed.push(name);
-                }
+            if d < oldest_kept && std::fs::remove_file(e.path()).is_ok() {
+                removed.push(name);
             }
         }
         removed.sort();
@@ -185,7 +183,7 @@ impl Audit {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let mut out = Vec::new();
         for (_, path) in files {
             let Ok(f) = std::fs::File::open(&path) else {

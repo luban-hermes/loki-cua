@@ -254,7 +254,7 @@ pub fn from_scutil(text: &str) -> Option<Detected> {
 /// 优先 https，其次 http，其次 socks；`DIRECT` 表示直连。
 pub fn parse_windows_proxy_list(s: &str) -> Option<String> {
     let parts: Vec<&str> = s
-        .split(|c| c == ';' || c == ' ')
+        .split([';', ' '])
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
@@ -475,14 +475,14 @@ mod tests {
             (("org.gnome.system.proxy", "mode"), "'manual'"),
             (("org.gnome.system.proxy.https", "host"), "''"),
             (("org.gnome.system.proxy.https", "port"), "0"),
-            (("org.gnome.system.proxy.socks", "host"), "'10.0.0.12'"),
+            (("org.gnome.system.proxy.socks", "host"), "'192.0.2.12'"),
             (("org.gnome.system.proxy.socks", "port"), "1080"),
-            (("org.gnome.system.proxy.http", "host"), "'10.0.0.12'"),
+            (("org.gnome.system.proxy.http", "host"), "'192.0.2.12'"),
             (("org.gnome.system.proxy.http", "port"), "10808"),
         ]
         .into();
         let d = from_gsettings(|s, k| kv.get(&(s, k)).map(|v| v.to_string())).unwrap();
-        assert_eq!(d.url.as_deref(), Some("socks5://10.0.0.12:1080"));
+        assert_eq!(d.url.as_deref(), Some("socks5://192.0.2.12:1080"));
         let kv2: HashMap<(&str, &str), &str> = [
             (("org.gnome.system.proxy", "mode"), "'manual'"),
             (("org.gnome.system.proxy.https", "host"), "'proxy.lan'"),
@@ -502,15 +502,15 @@ mod tests {
 
     #[test]
     fn kioslaverc() {
-        let t = "[General]\nx=1\n[Proxy Settings]\nProxyType=1\nhttpProxy=http://10.0.0.12 10808\nhttpsProxy=http://10.0.0.12:10809\nsocksProxy=\n";
+        let t = "[General]\nx=1\n[Proxy Settings]\nProxyType=1\nhttpProxy=http://192.0.2.12 10808\nhttpsProxy=http://192.0.2.12:10809\nsocksProxy=\n";
         assert_eq!(
             from_kioslaverc(t).unwrap().url.as_deref(),
-            Some("http://10.0.0.12:10809")
+            Some("http://192.0.2.12:10809")
         );
-        let t = "[Proxy Settings]\nProxyType=1\nsocksProxy=socks://10.0.0.12 1080\n";
+        let t = "[Proxy Settings]\nProxyType=1\nsocksProxy=socks://192.0.2.12 1080\n";
         assert_eq!(
             from_kioslaverc(t).unwrap().url.as_deref(),
-            Some("socks5://10.0.0.12:1080")
+            Some("socks5://192.0.2.12:1080")
         );
         let t = "[Proxy Settings]\nProxyType=0\nhttpProxy=http://a 1\n";
         assert!(from_kioslaverc(t).is_none());
@@ -538,8 +538,8 @@ mod tests {
     #[test]
     fn windows_lists() {
         assert_eq!(
-            parse_windows_proxy_list("10.0.0.12:10808").as_deref(),
-            Some("http://10.0.0.12:10808")
+            parse_windows_proxy_list("192.0.2.12:10808").as_deref(),
+            Some("http://192.0.2.12:10808")
         );
         assert_eq!(
             parse_windows_proxy_list("http=a:1;https=b:2;socks=c:3").as_deref(),
@@ -577,8 +577,10 @@ mod tests {
 
     #[test]
     fn effective_modes() {
-        let mut c = ProxyConfig::default();
-        c.mode = ProxyMode::None;
+        let mut c = ProxyConfig {
+            mode: ProxyMode::None,
+            ..Default::default()
+        };
         assert_eq!(effective(&c).0, Effective::Direct);
         c.mode = ProxyMode::Manual;
         c.manual_url = "http://u:pw@h:3128".into();

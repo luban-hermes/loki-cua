@@ -1,2 +1,137 @@
 # loki-cua
-Loki CUA plugin: computer-use drivers (Windows-MCP / Cua Driver / agent-desktop) with auth and audit
+
+Loki CUA 插件：让外部 AI Agent 通过 **MCP（Streamable HTTP，2025-06-18）** 操作这台电脑的桌面——看窗口、截图、点击、输入。
+令牌鉴权、IP 白名单、审计都在插件里完成。插件是一个独立的单文件程序，通常由 Loki 桌面版下载、校验、启动和停止，也可以单独运行。
+
+Loki CUA plugin: lets remote AI agents operate this computer's desktop over MCP (Streamable HTTP, 2025-06-18),
+with bearer tokens, an IP allowlist and an audit log. It is a single self-contained binary.
+
+> ⚠️ **安全提示 / Security**
+> - 插件**默认监听所有网卡**（`0.0.0.0:18780`）。同一网络里任何拿到令牌的人都能操作这台电脑的桌面（整台电脑，不分应用）。
+> - **像保管密码一样保管令牌**；不用的令牌及时删除，怀疑泄露就重置。
+> - 按需在设置页填写 **IP 白名单**（CIDR，每行一个），或把监听地址改成 `127.0.0.1` 只允许本机。
+> - 设置页、`/shutdown` 只接受本机（127.0.0.1 / ::1）访问，不需要令牌。
+>
+> The plugin listens on **all interfaces** by default. Anyone on the network who holds a token can control this
+> desktop. Keep tokens secret, use the IP allowlist, or bind to `127.0.0.1`.
+
+## 三端驱动 / Drivers
+
+插件自己不实现桌面操作，而是从 GitHub 下载各系统锁定版本的开源驱动（版本和 SHA-256 写在 [`drivers.toml`](drivers.toml)），
+以 stdio MCP 子进程运行，工具原样透传：
+
+| 系统 | 驱动 | 许可 | 状态 |
+|---|---|---|---|
+| Linux（Ubuntu 24.04+，X11 / Wayland，x86_64） | [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) `agent-desktop mcp` | Apache-2.0 | ✅ 本版本已接入 |
+| Windows 10 1809+ / Server 2019+ | [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)（经 [uv](https://github.com/astral-sh/uv) 安装） | MIT | 后续版本 |
+| macOS 13+（Apple Silicon） | [trycua/cua](https://github.com/trycua/cua) 的 Cua Driver（只装核心） | MIT | 后续版本 |
+
+尚未接入驱动的系统上插件照常启动，`/healthz` 的 `driver_state` 为 `error`。
+
+- 首次 `serve` 时下载驱动到数据目录的 `drivers/`，核对 SHA-256，不一致就删掉并报错。
+- 多个远程连接同时调用 `tools/call` 时按到达顺序排队、一次只执行一个（桌面只有一套鼠标键盘）；排队超过 120 秒返回 `queue_timeout`（HTTP 503）。
+- 驱动进程退出会自动重启一次，再退出则 `/mcp` 返回 `driver_unavailable`（HTTP 503），设置页显示原因并可手动重试。
+- 没有桌面会话（Linux 没有 `DISPLAY` 和 `WAYLAND_DISPLAY`；Windows 在 session 0）时不启动驱动，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
+- Linux Wayland：遇到系统授权弹窗（portal）时需要在这台电脑上点同意。
+
+## 运行 / Run
+
+```bash
+loki-cua            # 等同 loki-cua serve
+loki-cua version
+```
+
+首次启动会生成令牌「默认」，**明文只在设置页显示一次**：用浏览器在这台电脑上打开 <http://127.0.0.1:18780/settings> 复制保存。
+配置里只存令牌的 SHA-256；忘了就在设置页「重置」。
+
+数据目录 / Data directory：
+
+| 系统 | 位置 |
+|---|---|
+| Windows | `%APPDATA%\loki-cua\` |
+| macOS | `~/Library/Application Support/loki-cua/` |
+| Linux | `~/.config/loki-cua/` |
+
+里面有 `config.toml`（配置）、`audit/`（审计，每天一个 `YYYY-MM-DD.jsonl`）、`drivers/`（驱动）、`runtime.json`（运行时写入 `{"port","pid","started_at"}`，退出时删除）、`loki-cua.log`（日志）。
+
+退出码 / Exit codes：`0` 正常退出；`2` 端口被占用（`port_in_use`）；`3` 配置文件损坏（日志写明原因，不会自动覆盖）。
+
+## 配置 Agent / Configure your agent
+
+- MCP 地址：`http://<这台电脑的 IP>:18780/mcp`（设置页「运行状态」列出本机局域网 IP）
+- 传输：Streamable HTTP
+- 请求头：`Authorization: Bearer <令牌>`
+
+示例（支持 HTTP 传输与自定义请求头的 MCP 客户端）：
+
+```json
+{
+  "mcpServers": {
+    "loki-cua": {
+      "type": "http",
+      "url": "http://192.168.1.20:18780/mcp",
+      "headers": { "Authorization": "Bearer <令牌>" }
+    }
+  }
+}
+```
+
+用 MCP Inspector 命令行验证：
+
+```bash
+npx @modelcontextprotocol/inspector --cli http://192.168.1.20:18780/mcp --transport http \
+  --header "Authorization: Bearer <令牌>" --method tools/list
+```
+
+`tools/list` 返回的就是驱动的工具列表（Linux 上为 agent-desktop 的 `desktop_snapshot`、`desktop_screenshot`、`desktop_click`、`desktop_type`、`desktop_launch` 等），
+`tools/call` 原样转给驱动。
+
+## 接口 / Endpoints
+
+| 路径 | 访问 | 说明 |
+|---|---|---|
+| `GET /healthz` | 任何来源，不要令牌 | `{"ok":true,"version":"…","driver":"agent-desktop","driver_state":"ready\|downloading\|error"}` |
+| `POST /mcp` | 要 `Authorization: Bearer <令牌>`；受 IP 白名单限制 | MCP Streamable HTTP。没带或令牌不对 401；来源 IP 不在白名单 403 |
+| `GET /settings` | 只允许本机 | 中文设置页 |
+| `POST /shutdown` | 只允许本机 | 断开所有连接 → 停驱动 → 退出（退出码 0） |
+| `/api/settings/*` | 只允许本机 | 设置页用的接口 |
+
+## 审计 / Audit
+
+每个到达 `/mcp` 的请求（含被 401、403 拒绝的）记一行 JSON 到 `audit/YYYY-MM-DD.jsonl`（本机时区）：
+
+```json
+{"time":"2026-12-30T15:04:05+09:00","ip":"192.168.1.30","token":"默认","method":"tools/call","tool":"desktop_type","args":{"ref_id":"@s1:e3","text":"你好"},"result":"ok","duration_ms":412,"result_bytes":233}
+```
+
+- 参数里超过 200 字的字符串截断并注明原长度；图片 / 二进制只记大小；截图等返回内容不存原图，只记大小（`result_bytes`）。
+- 默认保留 30 天（设置页可改 1–365 天），每天启动时和零点清理。
+- 设置页显示最近 500 条，可按 IP、令牌、工具筛选，可导出当天文件。
+- 写审计失败不影响请求，只记日志。
+
+## 下载代理 / Download proxy
+
+下载驱动时使用（不影响 Loki 本身）：
+
+- **自动识别系统代理**（默认）：Windows 读系统代理设置（含 PAC、自动检测）；macOS 读系统网络代理设置；Linux 读 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 和桌面代理设置（GNOME、KDE）。
+- **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@10.0.0.1:1080`。
+- **不用代理**。
+- 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前。
+
+## 开发 / Development
+
+```bash
+cargo test            # 单元测试 + 进程内 HTTP 测试（用 examples/mock_driver.rs 假驱动）
+cargo clippy --all-targets -- -D warnings
+```
+
+- 环境变量 `LOKI_CUA_DATA_DIR` 可覆盖数据目录（测试、同机多实例）。
+- 开发调试可用 `LOKI_CUA_DRIVER_BIN=<驱动程序>`（参数用 `LOKI_CUA_DRIVER_ARGS`，默认 `mcp`）跳过下载、直接用本地驱动。
+
+发布：推 `v*` 标签，GitHub Actions 在 Windows、Linux、macOS（arm64）上编译并发 Release，附件为
+`loki-cua-<标签>-windows-x64.zip`、`loki-cua-<标签>-linux-x64.tar.gz`、`loki-cua-<标签>-macos-arm64.tar.gz`、
+`loki-plugin.json`（Loki 本机组件插件清单，`version` 与标签一致）和 `SHA256SUMS`。标签版本必须与 `Cargo.toml` 的版本一致。暂不做代码签名。
+
+## 许可 / License
+
+MIT，见 [LICENSE](LICENSE)。第三方组件见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

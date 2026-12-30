@@ -88,7 +88,7 @@ fn valid_entry_path(p: &str) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    !p.split(|c| c == '/' || c == '\\').any(|seg| seg == "..")
+    !p.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// 按 R14-12 校验清单，返回第一处错误。

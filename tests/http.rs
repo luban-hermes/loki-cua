@@ -296,9 +296,9 @@ async fn token_required_and_audited() {
     assert_eq!(a[0]["token"], "");
     assert_eq!(a[0]["ip"], "127.0.0.1");
     assert_eq!(a[0]["method"], "tools/list");
-    for i in 1..5 {
-        assert_eq!(a[i]["result"], "token_invalid");
-        assert_eq!(a[i]["token"], "");
+    for x in &a[1..5] {
+        assert_eq!(x["result"], "token_invalid");
+        assert_eq!(x["token"], "");
     }
     assert_eq!(a[7]["method"], "HTTP GET");
     assert_eq!(a[8]["result"], "ok");
@@ -934,15 +934,15 @@ async fn audit_list_filter_export_and_retention() {
 #[tokio::test(flavor = "multi_thread")]
 async fn proxy_and_listen_settings() {
     let s = start(Opts::default()).await;
-    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://u:secret@10.0.0.12:1080", "github_mirror": "https://ghfast.top/"}))).await;
+    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://u:secret@192.0.2.12:1080", "github_mirror": "https://ghfast.top/"}))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let st = s.api("GET", "/state", None).await.json();
     assert_eq!(st["proxy"]["mode"], "manual");
-    assert_eq!(st["proxy"]["manual_url"], "socks5://u:***@10.0.0.12:1080");
+    assert_eq!(st["proxy"]["manual_url"], "socks5://u:***@192.0.2.12:1080");
     assert_eq!(st["proxy"]["detected"]["source"], "手动");
     assert!(!s.api("GET", "/state", None).await.body.contains("secret"));
     // 回传打码地址时保留原密码
-    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://u:***@10.0.0.12:1080", "github_mirror": ""}))).await;
+    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://u:***@192.0.2.12:1080", "github_mirror": ""}))).await;
     assert_eq!(r.status, 200);
     assert_eq!(
         Config::load(&s.st.paths.config())
@@ -950,7 +950,7 @@ async fn proxy_and_listen_settings() {
             .unwrap()
             .proxy
             .manual_url,
-        "socks5://u:secret@10.0.0.12:1080"
+        "socks5://u:secret@192.0.2.12:1080"
     );
     assert_eq!(
         s.api(

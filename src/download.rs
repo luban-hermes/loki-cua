@@ -9,10 +9,8 @@ use std::time::Duration;
 /// 镜像前缀校验：要以 `https://` 或 `http://` 开头。
 pub fn validate_mirror(m: &str) -> Result<(), String> {
     let m = m.trim();
-    if m.starts_with("https://") || m.starts_with("http://") {
-        if m.len() > "https://".len() {
-            return Ok(());
-        }
+    if (m.starts_with("https://") || m.starts_with("http://")) && m.len() > "https://".len() {
+        return Ok(());
     }
     Err("GitHub 下载镜像前缀要以 https:// 开头，如 https://ghfast.top/".into())
 }

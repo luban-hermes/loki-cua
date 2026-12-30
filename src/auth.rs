@@ -168,7 +168,7 @@ mod tests {
         let b = generate_token();
         let ha = hash_token(&a);
         let hb = hash_token(&b);
-        let stored = vec![
+        let stored = [
             ("默认".to_string(), ha.clone()),
             ("同事".to_string(), hb.clone()),
         ];
@@ -181,7 +181,7 @@ mod tests {
         // 拿摘要本身当令牌不能通过
         assert_eq!(verify_token(&ha, it()), None);
         // 摘要损坏的条目不会误匹配
-        let bad = vec![("坏".to_string(), "zz".to_string())];
+        let bad = [("坏".to_string(), "zz".to_string())];
         assert_eq!(
             verify_token(&a, bad.iter().map(|(n, h)| (n.as_str(), h.as_str()))),
             None

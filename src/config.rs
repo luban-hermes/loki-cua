@@ -5,21 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
     /// 自动识别系统代理（默认）
+    #[default]
     System,
     /// 手动：HTTP 或 SOCKS5 地址，可带用户名密码
     Manual,
     /// 不用代理
     None,
-}
-
-impl Default for ProxyMode {
-    fn default() -> Self {
-        ProxyMode::System
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
