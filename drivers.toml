@@ -1,0 +1,26 @@
+# 各系统的 CUA 驱动（R14-19）。版本和 SHA-256 写死在这里，编译进插件，随插件版本升级。
+# 插件首次 serve 时下载到 <数据目录>/drivers/<driver>/<version>/，核对 SHA-256 后以 stdio MCP 子进程运行。
+# 没有 url 的系统表示本版本尚未接入驱动（/healthz 的 driver_state 为 error）。
+
+[linux-x64]
+driver = "agent-desktop"
+repo = "vercel-labs/agent-desktop"
+version = "v1.4.1"
+license = "Apache-2.0"
+url = "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "c23fe4e4bcc59dc3775482a623c73c7984c62b2f8dd0ffdec0a92e6bebff6605"
+archive = "tar.gz"
+bin = "agent-desktop"
+args = ["mcp"]
+
+# Windows：CursorTouch/Windows-MCP（经 astral-sh/uv 安装），后续工单接入。
+[windows-x64]
+driver = "windows-mcp"
+repo = "CursorTouch/Windows-MCP"
+license = "MIT"
+
+# macOS：trycua/cua 的 Cua Driver（只装核心），后续工单接入。
+[macos-arm64]
+driver = "cua-driver"
+repo = "trycua/cua"
+license = "MIT"

@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loki CUA 插件设置</title>
+<style>
+  :root { --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --bg:#f6f8fa; --accent:#0969da; --danger:#cf222e; --ok:#1a7f37; --warn:#9a6700; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; color:var(--fg); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:14px 24px; display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:2; }
+  header h1 { font-size:18px; margin:0; }
+  main { max-width:980px; margin:0 auto; padding:16px 24px 48px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px 20px; margin:16px 0; }
+  section h2 { font-size:16px; margin:0 0 12px; }
+  .grid { display:grid; grid-template-columns:160px 1fr; gap:6px 16px; }
+  .grid div:nth-child(odd) { color:var(--muted); }
+  .badge { display:inline-block; padding:0 8px; border-radius:10px; font-size:12px; border:1px solid var(--line); }
+  .badge.ready { color:var(--ok); border-color:var(--ok); }
+  .badge.downloading { color:var(--warn); border-color:var(--warn); }
+  .badge.error { color:var(--danger); border-color:var(--danger); }
+  button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:#f6f8fa; cursor:pointer; }
+  button:hover { background:#eef1f4; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { background:var(--danger); color:#fff; border-color:var(--danger); }
+  input[type=text], input[type=number], textarea, select { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; }
+  textarea { width:100%; min-height:90px; font-family:ui-monospace, Consolas, monospace; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; border-bottom:1px solid var(--line); padding:4px 6px; vertical-align:top; }
+  th { color:var(--muted); font-weight:normal; }
+  td.args { font-family:ui-monospace, Consolas, monospace; max-width:320px; word-break:break-all; }
+  .muted { color:var(--muted); }
+  .note { color:var(--muted); font-size:12px; margin:6px 0 0; }
+  .warnbox { border:1px solid #d4a72c; background:#fff8c5; border-radius:6px; padding:8px 12px; margin:8px 0; }
+  .secret { font-family:ui-monospace, Consolas, monospace; background:#f6f8fa; border:1px dashed var(--line); padding:6px 8px; border-radius:6px; word-break:break-all; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .err { color:var(--danger); }
+  .okmsg { color:var(--ok); }
+  pre.tail { background:#f6f8fa; padding:8px; border-radius:6px; max-height:160px; overflow:auto; font-size:12px; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Loki CUA 插件设置</h1>
+  <button class="danger" id="btnStop">停止并断开所有连接</button>
+</header>
+<main>
+  <div class="warnbox">本插件默认监听所有网卡：任何拿到令牌的人都能操作这台电脑的桌面。请像保管密码一样保管令牌，并按需填写 IP 白名单。</div>
+  <div id="globalMsg"></div>
+
+  <section id="secStatus">
+    <h2>运行状态</h2>
+    <div class="grid">
+      <div>版本</div><div id="stVersion">—</div>
+      <div>驱动</div><div id="stDriver">—</div>
+      <div>驱动状态</div><div id="stDriverState">—</div>
+      <div>监听地址和端口</div><div id="stListen">—</div>
+      <div>MCP 地址</div><div id="stMcp">—</div>
+      <div>本机局域网 IP</div><div id="stIps">—</div>
+      <div>当前连接数</div><div id="stConn">—</div>
+      <div>数据目录</div><div id="stDir" class="muted">—</div>
+    </div>
+    <div id="driverExtra"></div>
+  </section>
+
+  <section id="secTokens">
+    <h2>令牌</h2>
+    <div id="pending"></div>
+    <table><thead><tr><th>名称</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="tokenRows"></tbody></table>
+    <div class="row">
+      <input type="text" id="newTokenName" maxlength="30" placeholder="新令牌名称（1–30 字）">
+      <button class="primary" id="btnNewToken">新建令牌</button>
+    </div>
+    <p class="note">配置里只保存令牌的 SHA-256，明文只在新建或重置时显示一次；至少保留一个令牌。外部 Agent 请求 /mcp 时带 <code>Authorization: Bearer &lt;令牌&gt;</code>。</p>
+  </section>
+
+  <section id="secAllow">
+    <h2>IP 白名单</h2>
+    <textarea id="allowText" placeholder="每行一个 CIDR，如 10.0.0.0/8 或 2001:db8::/32；留空 = 允许所有来源"></textarea>
+    <div class="row"><button class="primary" id="btnAllow">保存白名单</button><span id="allowMsg"></span></div>
+    <p class="note">只作用于 /mcp。来源 IP 不在白名单时返回 403 并记审计。</p>
+  </section>
+
+  <section id="secListen">
+    <h2>监听地址与端口</h2>
+    <div class="row">
+      <label>地址 <input type="text" id="listenAddr" size="16"></label>
+      <label>端口 <input type="number" id="listenPort" min="1" max="65535" style="width:100px"></label>
+      <button class="primary" id="btnListen">保存</button><span id="listenMsg"></span>
+    </div>
+    <p class="note">0.0.0.0 = 所有网卡（默认），127.0.0.1 = 只允许本机。修改后需要重启插件才生效。</p>
+  </section>
+
+  <section id="secProxy">
+    <h2>下载代理</h2>
+    <p class="note" style="margin-top:0">插件下载驱动时使用，不影响 Loki 本身。</p>
+    <div class="row">
+      <label><input type="radio" name="pmode" value="system"> 自动识别系统代理</label>
+      <label><input type="radio" name="pmode" value="manual"> 手动</label>
+      <label><input type="radio" name="pmode" value="none"> 不用代理</label>
+    </div>
+    <div class="row"><span class="muted">识别到 / 当前使用：</span><span id="proxyDetected">—</span></div>
+    <div class="row"><label>手动代理地址 <input type="text" id="proxyUrl" size="40" placeholder="http://user:pass@10.0.0.1:8080 或 socks5://10.0.0.1:1080"></label></div>
+    <div class="row"><label>GitHub 下载镜像前缀（可选） <input type="text" id="proxyMirror" size="30" placeholder="https://ghfast.top/"></label></div>
+    <div class="row"><button class="primary" id="btnProxy">保存代理设置</button><span id="proxyMsg"></span></div>
+  </section>
+
+  <section id="secAudit">
+    <h2>审计</h2>
+    <div class="row">
+      <label>保留天数 <input type="number" id="retention" min="1" max="365" style="width:80px"></label>
+      <button id="btnRetention">保存</button><span id="retMsg"></span>
+    </div>
+    <div class="row">
+      <input type="text" id="fIp" placeholder="按 IP 筛选" size="16">
+      <input type="text" id="fToken" placeholder="按令牌筛选" size="12">
+      <input type="text" id="fTool" placeholder="按工具筛选" size="18">
+      <button id="btnAuditQuery">筛选</button>
+      <a href="/api/settings/audit/export" id="lnkExport"><button type="button">导出当天文件</button></a>
+    </div>
+    <p class="note">显示最近 500 条。每个到达 /mcp 的请求（含被 401、403 拒的）都记一行；截图等返回内容只记大小。</p>
+    <div style="overflow:auto">
+    <table><thead><tr><th>时间</th><th>IP</th><th>令牌</th><th>方法</th><th>工具</th><th>参数</th><th>结果</th><th>耗时</th></tr></thead><tbody id="auditRows"></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+async function api(method, path, body) {
+  const opt = { method, headers: { "X-Loki-CUA": "1" } };
+  if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = null; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) { throw new Error((data && (data.message || data.error)) || ("HTTP " + r.status)); }
+  return data;
+}
+function flash(el, text, ok) { el.className = ok ? "okmsg" : "err"; el.textContent = text; if (ok) setTimeout(() => { el.textContent = ""; }, 3000); }
+function stateText(s) { return { ready: "就绪", downloading: "准备中", error: "出错" }[s] || s; }
+function fmtBytes(n) { if (n == null) return ""; if (n < 1024) return n + " B"; if (n < 1048576) return (n/1024).toFixed(1) + " KB"; return (n/1048576).toFixed(1) + " MB"; }
+function copy(text, btn) {
+  const done = () => { const o = btn.textContent; btn.textContent = "已复制"; setTimeout(() => btn.textContent = o, 1500); };
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done)); else fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); try { document.execCommand("copy"); done(); } catch (e) {} t.remove(); }
+
+let current = null, dirty = { allow: false, listen: false, proxy: false, retention: false };
+function showSecret(name, token, ackable) {
+  const box = document.createElement("div");
+  box.className = "warnbox";
+  box.innerHTML = '<div>令牌「' + esc(name) + '」的明文只显示这一次，请现在复制保存：</div><div class="row"><span class="secret">' + esc(token) + '</span><button class="primary">复制</button>' + (ackable ? '<button>我已保存</button>' : '<button>关闭</button>') + '</div>';
+  const [btnCopy, btnClose] = box.querySelectorAll("button");
+  btnCopy.onclick = () => copy(token, btnCopy);
+  btnClose.onclick = async () => { if (ackable) { try { await api("POST", "/api/settings/tokens/ack", { name }); } catch (e) {} } box.remove(); };
+  $("pending").appendChild(box);
+}
+
+async function load() {
+  let s;
+  try { s = await api("GET", "/api/settings/state"); } catch (e) { $("globalMsg").innerHTML = '<div class="warnbox err">读取状态失败：' + esc(e.message) + '</div>'; return; }
+  $("globalMsg").innerHTML = s.restart_required ? '<div class="warnbox">监听地址或端口已修改（' + esc(s.config_listen.addr) + ':' + s.config_listen.port + '），重启插件后生效。</div>' : "";
+  current = s;
+  const d = s.driver;
+  $("stVersion").textContent = s.version + "（" + s.platform + "）";
+  $("stDriver").textContent = d.name + (d.version ? " " + d.version : "");
+  let st = '<span class="badge ' + esc(d.state) + '">' + esc(stateText(d.state)) + '</span> ' + esc(d.detail);
+  if (d.downloaded != null) st += "（" + fmtBytes(d.downloaded) + (d.total ? " / " + fmtBytes(d.total) : "") + "）";
+  if (d.restarts) st += ' <span class="muted">已自动重启 ' + d.restarts + ' 次</span>';
+  $("stDriverState").innerHTML = st;
+  let extra = "";
+  if (d.can_retry) extra += '<div class="row"><button id="btnRetry">重新下载 / 启动驱动</button></div>';
+  if (d.state === "error" && d.stderr_tail && d.stderr_tail.length) extra += '<div class="muted">驱动最后输出：</div><pre class="tail">' + esc(d.stderr_tail.join("\n")) + '</pre>';
+  $("driverExtra").innerHTML = extra;
+  if ($("btnRetry")) $("btnRetry").onclick = async () => { try { await api("POST", "/api/settings/driver/retry"); load(); } catch (e) { alert(e.message); } };
+  $("stListen").textContent = s.listen.addr + ":" + s.listen.port;
+  const host = (s.listen.addr === "0.0.0.0" || s.listen.addr === "::") ? (s.lan_ips[0] || "127.0.0.1") : s.listen.addr;
+  const hostFmt = host.includes(":") ? "[" + host + "]" : host;
+  $("stMcp").innerHTML = '<code>http://' + esc(hostFmt) + ':' + s.listen.port + '/mcp</code>';
+  $("stIps").textContent = s.lan_ips.length ? s.lan_ips.join("，") : "（无）";
+  $("stConn").textContent = s.connections + (s.connection_list.length ? "（" + s.connection_list.map(c => c.ip + " / " + c.token).join("，") + "）" : "");
+  $("stDir").textContent = s.data_dir;
+
+  if (!$("pending").dataset.init) {
+    $("pending").dataset.init = "1";
+    s.pending_tokens.forEach(p => showSecret(p.name, p.token, true));
+  }
+  const rows = s.tokens.map(t => '<tr><td>' + esc(t.name) + '</td><td>' + esc(t.created_at) + '</td><td><button data-reset="' + esc(t.name) + '">重置</button> <button data-del="' + esc(t.name) + '"' + (s.tokens.length <= 1 ? ' disabled title="至少保留一个令牌"' : '') + '>删除</button></td></tr>');
+  $("tokenRows").innerHTML = rows.join("");
+  $("tokenRows").querySelectorAll("button[data-del]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.del; if (!confirm("删除令牌「" + name + "」？用它连接的 Agent 将无法再调用。")) return;
+    try { await api("DELETE", "/api/settings/tokens/" + encodeURIComponent(name)); load(); } catch (e) { alert(e.message); }
+  });
+  $("tokenRows").querySelectorAll("button[data-reset]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.reset; if (!confirm("重置令牌「" + name + "」？旧令牌立即失效。")) return;
+    try { const r = await api("POST", "/api/settings/tokens/" + encodeURIComponent(name) + "/reset"); showSecret(r.name, r.token, false); load(); } catch (e) { alert(e.message); }
+  });
+
+  if (!dirty.allow) $("allowText").value = s.ip_allowlist.join("\n");
+  if (!dirty.listen) { $("listenAddr").value = s.config_listen.addr; $("listenPort").value = s.config_listen.port; }
+  if (!dirty.proxy) {
+    document.querySelectorAll("input[name=pmode]").forEach(r => r.checked = (r.value === s.proxy.mode));
+    $("proxyUrl").value = s.proxy.manual_url; $("proxyMirror").value = s.proxy.github_mirror;
+  }
+  const det = s.proxy.detected;
+  $("proxyDetected").textContent = det.source + (det.url ? "：" + det.url : "");
+  if (!dirty.retention) $("retention").value = s.audit_retention_days;
+}
+
+async function loadAudit() {
+  const q = new URLSearchParams({ ip: $("fIp").value, token: $("fToken").value, tool: $("fTool").value });
+  let r; try { r = await api("GET", "/api/settings/audit?" + q.toString()); } catch (e) { return; }
+  $("auditRows").innerHTML = r.items.map(a => '<tr><td>' + esc(a.time) + '</td><td>' + esc(a.ip) + '</td><td>' + esc(a.token) + '</td><td>' + esc(a.method) + '</td><td>' + esc(a.tool) + '</td><td class="args">' + esc(a.args == null ? "" : JSON.stringify(a.args)) + '</td><td>' + esc(a.result) + (a.result_bytes != null ? ' <span class="muted">' + fmtBytes(a.result_bytes) + '</span>' : '') + '</td><td>' + esc(a.duration_ms) + ' ms</td></tr>').join("") || '<tr><td colspan="8" class="muted">暂无记录</td></tr>';
+}
+
+$("allowText").oninput = () => dirty.allow = true;
+["listenAddr", "listenPort"].forEach(id => $(id).oninput = () => dirty.listen = true);
+["proxyUrl", "proxyMirror"].forEach(id => $(id).oninput = () => dirty.proxy = true);
+document.querySelectorAll("input[name=pmode]").forEach(r => r.onchange = () => dirty.proxy = true);
+$("retention").oninput = () => dirty.retention = true;
+
+$("btnNewToken").onclick = async () => {
+  const name = $("newTokenName").value.trim(); if (!name) { alert("请填写令牌名称"); return; }
+  try { const r = await api("POST", "/api/settings/tokens", { name }); $("newTokenName").value = ""; showSecret(r.name, r.token, false); load(); } catch (e) { alert(e.message); }
+};
+$("btnAllow").onclick = async () => {
+  const lines = $("allowText").value.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+  try { await api("PUT", "/api/settings/allowlist", { lines }); dirty.allow = false; flash($("allowMsg"), "已保存", true); load(); } catch (e) { flash($("allowMsg"), e.message, false); }
+};
+$("btnListen").onclick = async () => {
+  try { await api("PUT", "/api/settings/listen", { addr: $("listenAddr").value.trim(), port: parseInt($("listenPort").value, 10) || 0 }); dirty.listen = false; flash($("listenMsg"), "已保存，重启插件后生效", true); load(); } catch (e) { flash($("listenMsg"), e.message, false); }
+};
+$("btnProxy").onclick = async () => {
+  const m = document.querySelector("input[name=pmode]:checked");
+  try { await api("PUT", "/api/settings/proxy", { mode: m ? m.value : "system", manual_url: $("proxyUrl").value.trim(), github_mirror: $("proxyMirror").value.trim() }); dirty.proxy = false; flash($("proxyMsg"), "已保存", true); load(); } catch (e) { flash($("proxyMsg"), e.message, false); }
+};
+$("btnRetention").onclick = async () => {
+  try { await api("PUT", "/api/settings/audit-retention", { days: parseInt($("retention").value, 10) || 0 }); dirty.retention = false; flash($("retMsg"), "已保存", true); } catch (e) { flash($("retMsg"), e.message, false); }
+};
+$("btnAuditQuery").onclick = loadAudit;
+$("btnStop").onclick = async () => {
+  if (!confirm("停止插件？所有远程连接会立即断开，驱动停止，插件退出。")) return;
+  try { await fetch("/shutdown", { method: "POST" }); } catch (e) {}
+  document.querySelector("main").innerHTML = '<section><h2>插件已停止</h2><p>所有连接已断开。需要时请在 Loki 里重新启动插件。</p></section>';
+  clearInterval(timer);
+};
+load(); loadAudit();
+const timer = setInterval(() => { load(); }, 3000);
+</script>
+</body>
+</html>
