@@ -62,13 +62,14 @@ impl AppState {
         id
     }
 
-    pub fn touch_session(&self, id: &str) -> bool {
+    /// 刷新会话；会话不存在或不是这个令牌建立的返回 false（按 404 处理）。
+    pub fn touch_session(&self, id: &str, token: &str) -> bool {
         match self.sessions.lock().unwrap().get_mut(id) {
-            Some(s) => {
+            Some(s) if s.token == token => {
                 s.last_seen = Instant::now();
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -135,7 +136,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/mcp", any(crate::mcp::handle))
         .route("/settings", get(crate::settings::page))
         .route("/shutdown", post(crate::settings::shutdown))
-        .nest("/api/settings", crate::settings::api_router())
+        .nest("/api/settings", crate::settings::api_router(state.clone()))
         .with_state(state)
 }
 

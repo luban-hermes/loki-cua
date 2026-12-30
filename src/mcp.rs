@@ -214,6 +214,18 @@ async fn process(
         );
     }
 
+    // 0. 浏览器来源（MCP 2025-06-18 要求校验 Origin，防 DNS 重绑定）：带了非本机 Origin 直接拒；
+    //    不带 Origin 的客户端（Loki、命令行、Agent）不受影响
+    if let Some(o) = headers.get("origin") {
+        if !crate::settings::origin_is_local(o.to_str().unwrap_or(""), None) {
+            return Reply::json(
+                StatusCode::FORBIDDEN,
+                json!({"error": "origin_not_allowed"}),
+                "origin_not_allowed",
+            );
+        }
+    }
+
     // 1. IP 白名单（只作用于 /mcp）
     let (allow, tokens) = {
         let c = st.cfg.read().unwrap();
@@ -290,7 +302,7 @@ async fn process(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     if let Some(sid) = &session_id {
-        if !st.touch_session(sid) {
+        if !st.touch_session(sid, &token_name) {
             return Reply::json(
                 StatusCode::NOT_FOUND,
                 json!({"error": "session_not_found"}),

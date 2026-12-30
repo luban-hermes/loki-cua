@@ -31,6 +31,12 @@ pub fn agent(proxy: &Effective) -> Result<ureq::Agent, String> {
         .user_agent(concat!("loki-cua/", env!("CARGO_PKG_VERSION")));
     if let Effective::Url(u) = proxy {
         // ureq 认 http:// 与 socks5://；socks5h 按 socks5（ureq 在代理端解析域名）
+        if u.to_ascii_lowercase().starts_with("https://") {
+            return Err(format!(
+                "代理地址不可用：{}",
+                crate::proxy::HTTPS_PROXY_HINT
+            ));
+        }
         let u = u.replacen("socks5h://", "socks5://", 1);
         let p = ureq::Proxy::new(&u).map_err(|e| format!("代理地址不可用：{e}"))?;
         b = b.proxy(p);

@@ -1,7 +1,8 @@
 //! 设置页（R14-22）与 `/api/settings/*`、`/shutdown`：只允许本机回环来源，其他来源一律 403，不要令牌。
 //!
 //! 另外防浏览器跨站：`Host` 必须是 127.0.0.1 / localhost / [::1]（防 DNS 重绑定），
-//! 带 `Origin` 时必须是本机地址；会改设置的请求还必须带 `X-Loki-CUA: 1` 头（跨站表单发不出）。
+//! 带 `Origin` 时必须是本机地址且端口等于插件当前监听的端口（本机别的端口上的网页不行）；
+//! 会改设置的请求还必须带 `X-Loki-CUA: 1` 头（跨站表单发不出）。
 
 use crate::audit::{AuditFilter, RECENT_LIMIT};
 use crate::auth::{self, is_loopback, Allowlist};
@@ -39,15 +40,40 @@ fn host_is_local(host: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn origin_is_local(origin: &str) -> bool {
-    match origin.strip_prefix("http://") {
-        Some(rest) => host_is_local(rest.trim_end_matches('/')),
-        None => false,
+/// `Origin` 是否本机地址；给了 `port` 时还要求端口一致（没写端口按 80）。
+pub fn origin_is_local(origin: &str, port: Option<u16>) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let hostport = rest.trim_end_matches('/');
+    if !host_is_local(hostport) {
+        return false;
     }
+    let Some(want) = port else {
+        return true;
+    };
+    let given = match hostport.rsplit_once(':') {
+        // `[::1]` 这种不带端口的 IPv6 字面量，冒号在方括号里
+        Some((h, p)) if !p.contains(']') && !(h.starts_with('[') && !h.ends_with(']')) => {
+            p.parse::<u16>().ok()
+        }
+        _ => Some(80),
+    };
+    given == Some(want)
 }
 
-/// 本机来源检查。`mutating` 为 true 时还要求 `X-Loki-CUA: 1`。
+/// 本机来源检查（不核对 Origin 端口）。`mutating` 为 true 时还要求 `X-Loki-CUA: 1`。
 pub fn check_local(peer: IpAddr, headers: &HeaderMap, mutating: bool) -> Result<(), &'static str> {
+    check_local_on(peer, headers, mutating, None)
+}
+
+/// 本机来源检查；`port` 为插件当前监听端口，带 `Origin` 时端口必须一致。
+pub fn check_local_on(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    mutating: bool,
+    port: Option<u16>,
+) -> Result<(), &'static str> {
     if !is_loopback(peer) {
         return Err("forbidden_non_loopback");
     }
@@ -58,7 +84,7 @@ pub fn check_local(peer: IpAddr, headers: &HeaderMap, mutating: bool) -> Result<
         }
     }
     if let Some(o) = headers.get("origin") {
-        if !origin_is_local(o.to_str().unwrap_or("")) {
+        if !origin_is_local(o.to_str().unwrap_or(""), port) {
             return Err("forbidden_origin");
         }
     }
@@ -73,12 +99,13 @@ fn forbidden(code: &str) -> Response {
 }
 
 async fn guard_api(
+    State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD);
-    if let Err(c) = check_local(peer.ip(), req.headers(), mutating) {
+    if let Err(c) = check_local_on(peer.ip(), req.headers(), mutating, Some(st.listen.port())) {
         return forbidden(c);
     }
     let mut resp = next.run(req).await;
@@ -87,8 +114,12 @@ async fn guard_api(
     resp
 }
 
-pub async fn page(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
-    if let Err(c) = check_local(peer.ip(), &headers, false) {
+pub async fn page(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(c) = check_local_on(peer.ip(), &headers, false, Some(st.listen.port())) {
         return forbidden(c);
     }
     let mut r = Html(SETTINGS_HTML).into_response();
@@ -110,7 +141,7 @@ pub async fn shutdown(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(c) = check_local(peer.ip(), &headers, false) {
+    if let Err(c) = check_local_on(peer.ip(), &headers, false, Some(st.listen.port())) {
         return forbidden(c);
     }
     let st2 = st.clone();
@@ -122,7 +153,7 @@ pub async fn shutdown(
     Json(json!({"ok": true})).into_response()
 }
 
-pub fn api_router() -> Router<Arc<AppState>> {
+pub fn api_router(app: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/state", get(state))
         .route("/tokens", post(create_token))
@@ -136,7 +167,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/audit", get(audit_list))
         .route("/audit/export", get(audit_export))
         .route("/driver/retry", post(driver_retry))
-        .layer(middleware::from_fn(guard_api))
+        .layer(middleware::from_fn_with_state(app, guard_api))
 }
 
 fn bad(code: &str, message: impl Into<String>) -> Response {
@@ -149,7 +180,11 @@ fn bad(code: &str, message: impl Into<String>) -> Response {
 
 async fn state(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.cfg.read().unwrap().clone();
-    let (_, detected) = crate::proxy::effective(&cfg.proxy);
+    let pcfg = cfg.proxy.clone();
+    // 识别系统代理可能要起子进程或阻塞（WPAD），放到阻塞线程，结果缓存 30 秒
+    let detected = tokio::task::spawn_blocking(move || crate::proxy::effective_cached(&pcfg).1)
+        .await
+        .unwrap_or_default();
     let sessions = st.active_sessions();
     let pending: Vec<Value> = st
         .pending_tokens
@@ -359,10 +394,13 @@ struct ProxyBody {
 
 async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) -> Response {
     let current = st.cfg.read().unwrap().proxy.clone();
-    // 页面回显的是打码地址；没改（仍含 ***）就保留原地址
+    // 页面回显的是打码地址（scheme://***@host:port）：和打码后的旧地址完全相同才沿用旧地址；
+    // 只改了主机或端口、仍保留 ***@ 的，把旧的用户名密码接到新地址上
     let manual_url = match b.manual_url {
-        Some(u) if u.contains("***@") => current.manual_url.clone(),
-        Some(u) => u.trim().to_string(),
+        Some(u) => match unmask_manual_url(u.trim(), &current.manual_url) {
+            Ok(u) => u,
+            Err(m) => return bad("invalid_proxy", m),
+        },
         None => current.manual_url.clone(),
     };
     if b.mode == ProxyMode::Manual {
@@ -391,6 +429,27 @@ async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) ->
         }
         Err(m) => bad("save_failed", m),
     }
+}
+
+/// 把设置页提交的（可能打码的）手动代理地址还原成要保存的地址。
+pub fn unmask_manual_url(submitted: &str, current: &str) -> Result<String, String> {
+    if !submitted.contains("***@") {
+        return Ok(submitted.to_string());
+    }
+    if submitted == crate::proxy::mask_url(current) {
+        return Ok(current.to_string());
+    }
+    let cred = current
+        .split_once("://")
+        .and_then(|(_, rest)| rest.rsplit_once('@'))
+        .map(|(c, _)| c);
+    let (Some(cred), Some((scheme, rest))) = (cred, submitted.split_once("://")) else {
+        return Err("代理地址里的 *** 是打码后的用户名密码，请重新填写完整地址".into());
+    };
+    let host = rest
+        .strip_prefix("***@")
+        .ok_or_else(|| "代理地址里的 *** 是打码后的用户名密码，请重新填写完整地址".to_string())?;
+    Ok(format!("{scheme}://{cred}@{host}"))
 }
 
 #[derive(Deserialize)]
@@ -544,6 +603,54 @@ mod tests {
             check_local(lo, &hm(&[("origin", "null")]), false),
             Err("forbidden_origin")
         );
+    }
+
+    #[test]
+    fn origin_port_must_match() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let ok = |o: &str| {
+            check_local_on(
+                lo,
+                &hm(&[("host", "127.0.0.1:18780"), ("origin", o)]),
+                false,
+                Some(18780),
+            )
+        };
+        assert!(ok("http://127.0.0.1:18780").is_ok());
+        assert!(ok("http://localhost:18780").is_ok());
+        assert!(ok("http://[::1]:18780").is_ok());
+        assert_eq!(ok("http://localhost:5173"), Err("forbidden_origin"));
+        assert_eq!(ok("http://127.0.0.1"), Err("forbidden_origin"));
+        assert_eq!(ok("http://[::1]"), Err("forbidden_origin"));
+        assert!(origin_is_local("http://[::1]", Some(80)));
+        assert!(origin_is_local("http://localhost:5173", None));
+        assert!(!origin_is_local("http://evil.example:18780", Some(18780)));
+    }
+
+    #[test]
+    fn unmask_proxy_url() {
+        let cur = "socks5://u:secret@192.0.2.1:1080";
+        // 没改：沿用
+        assert_eq!(
+            unmask_manual_url("socks5://***@192.0.2.1:1080", cur).unwrap(),
+            cur
+        );
+        // 改了主机端口：用旧账号接新地址
+        assert_eq!(
+            unmask_manual_url("socks5://***@192.0.2.9:1081", cur).unwrap(),
+            "socks5://u:secret@192.0.2.9:1081"
+        );
+        assert_eq!(
+            unmask_manual_url("http://***@192.0.2.9:3128", cur).unwrap(),
+            "http://u:secret@192.0.2.9:3128"
+        );
+        // 新地址不打码：原样
+        assert_eq!(
+            unmask_manual_url("http://a:b@192.0.2.2:8080", cur).unwrap(),
+            "http://a:b@192.0.2.2:8080"
+        );
+        // 旧地址没有账号，却提交了 ***@
+        assert!(unmask_manual_url("http://***@192.0.2.2:8080", "http://192.0.2.1:8080").is_err());
     }
 
     #[test]

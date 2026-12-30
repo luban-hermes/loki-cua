@@ -84,7 +84,7 @@ fn serve() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let ip: IpAddr = match cfg.listen_addr.parse() {
             Ok(ip) => ip,
             Err(_) => {
@@ -137,7 +137,10 @@ fn serve() -> ExitCode {
         });
         fut.await;
         ExitCode::SUCCESS
-    })
+    });
+    // 驱动下载在 spawn_blocking 里，停止时不等它下完（否则要等上百 MB 下载结束才退出）
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    code
 }
 
 #[cfg(unix)]

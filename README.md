@@ -97,8 +97,8 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 | 路径 | 访问 | 说明 |
 |---|---|---|
 | `GET /healthz` | 任何来源，不要令牌 | `{"ok":true,"version":"…","driver":"agent-desktop","driver_state":"ready\|downloading\|error"}` |
-| `POST /mcp` | 要 `Authorization: Bearer <令牌>`；受 IP 白名单限制 | MCP Streamable HTTP。没带或令牌不对 401；来源 IP 不在白名单 403 |
-| `GET /settings` | 只允许本机 | 中文设置页 |
+| `POST /mcp` | 要 `Authorization: Bearer <令牌>`；受 IP 白名单限制 | MCP Streamable HTTP。没带或令牌不对 401；来源 IP 不在白名单 403；浏览器带了非本机 `Origin` 403；请求体超过 2 MB 返回 413 |
+| `GET /settings` | 只允许本机 | 中文设置页（浏览器 `Origin` 必须是本机且端口等于插件端口） |
 | `POST /shutdown` | 只允许本机 | 断开所有连接 → 停驱动 → 退出（退出码 0） |
 | `/api/settings/*` | 只允许本机 | 设置页用的接口 |
 
@@ -111,8 +111,11 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 ```
 
 - 参数里超过 200 字的字符串截断并注明原长度；图片 / 二进制只记大小；截图等返回内容不存原图，只记大小（`result_bytes`）。
+- 没通过鉴权或解析的请求（401、403、`parse_error` 等）不记参数，只记大小，如 `"<未认证，参数 1234 字节未记录>"`；`tool`、`method` 同样按 200 字截断。
+- 每行最长 4 KB，超出时 `args` 整段换成 `…(原长 N)`；请求体超过 2 MB 返回 413，记一行 `result=payload_too_large`。
+- Linux / macOS 上数据目录权限 0700，审计和日志文件 0600（审计里可能有 Agent 替用户输入的文字）。
 - 默认保留 30 天（设置页可改 1–365 天），每天启动时和零点清理。
-- 设置页显示最近 500 条，可按 IP、令牌、工具筛选，可导出当天文件。
+- 设置页显示最近 500 条，可按 IP、令牌、工具筛选（每个文件最多从末尾读 8 MB）；可导出当天文件（超过 16 MB 只导出最后 16 MB，完整文件在数据目录 `audit/` 下）。
 - 写审计失败不影响请求，只记日志。
 
 ## 下载代理 / Download proxy
@@ -120,7 +123,8 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 下载驱动时使用（不影响 Loki 本身）：
 
 - **自动识别系统代理**（默认）：Windows 读系统代理设置（含 PAC、自动检测）；macOS 读系统网络代理设置；Linux 读 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 和桌面代理设置（GNOME、KDE）。
-- **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@192.0.2.1:1080`。
+- **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@192.0.2.1:1080`。不支持 `https://` 代理地址（到代理本身走 TLS 的那种）；访问 HTTPS 网站的代理也写 `http://`。
+- 环境变量方式不处理 `NO_PROXY`（只用来下载 GitHub 上的驱动）。
 - **不用代理**。
 - 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前。
 

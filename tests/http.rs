@@ -664,6 +664,32 @@ async fn settings_cross_site_protection() {
     )
     .await;
     assert_eq!(r.status, 403);
+    // 本机别的端口上的网页（开发服务器等）→ 403；本端口的设置页 → 通过
+    let r = http(
+        "POST",
+        s.url("/shutdown"),
+        vec![("origin", "http://localhost:5173".into())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"], "forbidden_origin");
+    let r = http(
+        "GET",
+        s.url("/api/settings/state"),
+        vec![("origin", "http://127.0.0.1:1".into())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = http(
+        "GET",
+        s.url("/api/settings/state"),
+        vec![("origin", format!("http://127.0.0.1:{}", s.addr.port()))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
     // 表单方式（非 JSON）→ 拒绝
     let r = http(
         "POST",
@@ -967,6 +993,27 @@ async fn proxy_and_listen_settings() {
             .manual_url,
         "socks5://u:secret@192.0.2.12:1080"
     );
+    // 只改了主机端口（仍是 ***@）：用原账号接到新地址，不能悄悄丢掉改动
+    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://***@192.0.2.13:1081", "github_mirror": ""}))).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        Config::load(&s.st.paths.config())
+            .unwrap()
+            .unwrap()
+            .proxy
+            .manual_url,
+        "socks5://u:secret@192.0.2.13:1081"
+    );
+    // https:// 代理拒绝并提示
+    let r = s
+        .api(
+            "PUT",
+            "/proxy",
+            Some(json!({"mode": "manual", "manual_url": "https://192.0.2.1:8443"})),
+        )
+        .await;
+    assert_eq!(r.status, 422);
+    assert!(r.json()["message"].as_str().unwrap().contains("http://"));
     assert_eq!(
         s.api(
             "PUT",
@@ -1237,5 +1284,69 @@ async fn tampered_download_is_rejected() {
     // 调用 MCP 返回驱动不可用
     let r = s.call("desktop_screenshot", json!({})).await;
     assert_eq!(r.status, 503);
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_origin_and_session_binding() {
+    let s = start(Opts::default()).await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let h = |token: &str, extra: Vec<(&'static str, String)>| {
+        let mut v = vec![
+            ("content-type", "application/json".to_string()),
+            ("accept", "application/json, text/event-stream".to_string()),
+            ("authorization", format!("Bearer {token}")),
+        ];
+        v.extend(extra);
+        v
+    };
+    // 带非本机 Origin → 403，即使令牌对
+    let tok = s.token.clone();
+    let r = http(
+        "POST",
+        s.url("/mcp"),
+        h(&tok, vec![("origin", "https://evil.example".into())]),
+        Some(list.to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"], "origin_not_allowed");
+    assert_eq!(s.audit().last().unwrap()["result"], "origin_not_allowed");
+    // 本机 Origin、不带 Origin → 正常
+    let r = http(
+        "POST",
+        s.url("/mcp"),
+        h(&tok, vec![("origin", "http://localhost:6274".into())]),
+        Some(list.to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    // 会话绑定令牌：令牌 B 拿令牌 A 的会话 → 404
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let r = s.mcp(init).await;
+    let sid = r.header("mcp-session-id").unwrap();
+    let b = s
+        .api("POST", "/tokens", Some(json!({"name": "同事"})))
+        .await
+        .json();
+    let tok_b = b["token"].as_str().unwrap().to_string();
+    let r = http(
+        "POST",
+        s.url("/mcp"),
+        h(&tok_b, vec![("mcp-session-id", sid.clone())]),
+        Some(list.to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    assert_eq!(r.json()["error"], "session_not_found");
+    let r = http(
+        "POST",
+        s.url("/mcp"),
+        h(&tok, vec![("mcp-session-id", sid)]),
+        Some(list.to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200);
     s.stop().await;
 }

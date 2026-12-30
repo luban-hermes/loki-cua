@@ -24,10 +24,17 @@ pub struct Detected {
     pub url: Option<String>,
 }
 
-/// 手动代理地址校验：`http://`、`https://`、`socks5://`、`socks5h://`，必须有主机和端口。
+/// `https://` 代理（到代理本身走 TLS）下载用的 HTTP 库不支持时的提示。
+pub const HTTPS_PROXY_HINT: &str =
+    "不支持 https:// 代理地址（到代理的连接走 TLS），请写成 http://（HTTPS 网站也经 http:// 代理访问）或 socks5://";
+
+/// 手动代理地址校验：`http://`、`socks5://`、`socks5h://`，必须有主机和端口；`https://` 拒绝并提示。
 pub fn validate_manual_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    let rest = ["http://", "https://", "socks5://", "socks5h://"]
+    if u.to_ascii_lowercase().starts_with("https://") {
+        return Err(HTTPS_PROXY_HINT.into());
+    }
+    let rest = ["http://", "socks5://", "socks5h://"]
         .iter()
         .find_map(|p| u.strip_prefix(p))
         .ok_or_else(|| "代理地址要以 http:// 或 socks5:// 开头".to_string())?;
@@ -114,9 +121,15 @@ pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Detected> {
         if let Some(v) = get(k) {
             let v = v.trim();
             if !v.is_empty() {
+                let url = with_scheme(v, "http");
+                let note = if url.to_ascii_lowercase().starts_with("https://") {
+                    format!("（{HTTPS_PROXY_HINT}）")
+                } else {
+                    String::new()
+                };
                 return Some(Detected {
-                    source: format!("环境变量 {k}"),
-                    url: Some(with_scheme(v, "http")),
+                    source: format!("环境变量 {k}{note}"),
+                    url: Some(url),
                 });
             }
         }
@@ -285,6 +298,40 @@ pub fn parse_windows_proxy_list(s: &str) -> Option<String> {
         let host = v.split_once("://").map(|(_, r)| r.to_string()).unwrap_or(v);
         format!("socks5://{host}")
     })
+}
+
+/// 设置页用：识别结果缓存 30 秒（设置页每 3 秒刷新一次，Linux 每次识别要起几个 gsettings，
+/// Windows 自动检测可能阻塞几秒）。下载驱动时用 [`detect_system`] 现查。
+pub fn detect_system_cached() -> Detected {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Detected)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(30);
+    if let Some((t, d)) = CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < TTL {
+            return d.clone();
+        }
+    }
+    let d = detect_system();
+    *CACHE.lock().unwrap() = Some((Instant::now(), d.clone()));
+    d
+}
+
+/// 同 [`effective`]，自动识别用 30 秒缓存（设置页显示用）。
+pub fn effective_cached(cfg: &ProxyConfig) -> (Effective, Detected) {
+    if cfg.mode == ProxyMode::System {
+        let d = detect_system_cached();
+        let eff = match &d.url {
+            Some(u) => Effective::Url(u.clone()),
+            None => Effective::Direct,
+        };
+        let shown = Detected {
+            source: d.source.clone(),
+            url: d.url.as_deref().map(mask_url),
+        };
+        return (eff, shown);
+    }
+    effective(cfg)
 }
 
 /// 识别系统代理。
@@ -464,6 +511,9 @@ mod tests {
         .into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("socks5://127.0.0.1:1080"));
+        let env: HashMap<&str, &str> = [("HTTPS_PROXY", "https://192.0.2.1:8443")].into();
+        let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
+        assert!(d.source.contains(HTTPS_PROXY_HINT), "{}", d.source);
         let env: HashMap<&str, &str> = [("HTTPS_PROXY", "  ")].into();
         assert!(from_env(|k| env.get(k).map(|s| s.to_string())).is_none());
     }
@@ -569,6 +619,11 @@ mod tests {
         assert!(validate_manual_url("http://192.0.2.1").is_err());
         assert!(validate_manual_url("http://:80").is_err());
         assert!(validate_manual_url("ftp://a:1").is_err());
+        assert_eq!(
+            validate_manual_url("https://192.0.2.1:8443").unwrap_err(),
+            HTTPS_PROXY_HINT
+        );
+        assert!(validate_manual_url("HTTPS://192.0.2.1:8443").is_err());
         assert!(validate_manual_url("http://a:99999").is_err());
         assert_eq!(mask_url("socks5://u:secret@h:1"), "socks5://***@h:1");
         assert_eq!(mask_url("http://longusertoken@h:1"), "http://***@h:1");
