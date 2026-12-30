@@ -273,8 +273,11 @@ pub fn uv_venv_args(spec: &DriverSpec, layout: &UvLayout) -> Vec<String> {
 }
 
 /// `uv pip install` 的参数：按锁定清单装，`--require-hashes` 要求每个包（含依赖）都在清单里且哈希对上，
-/// `--only-binary :all:` 只装 wheel（不在用户电脑上跑任何包的构建脚本），依赖按 `exclude_newer` 解析。
-pub fn uv_install_args(spec: &DriverSpec, layout: &UvLayout) -> Vec<String> {
+/// `--only-binary :all:` 只装 wheel（不在用户电脑上跑任何包的构建脚本）。
+/// 不传 `--exclude-newer`：清单已把每个包的版本和哈希锁死，它对结果没有作用，反而要求索引给出每个文件的
+/// 上传时间（PEP 700），只提供 HTML（PEP 503）页面的镜像会被全部滤掉而装不上。`exclude_newer` 只用于生成清单，
+/// 并由 [`check_lock`] 核对清单开头一致。
+pub fn uv_install_args(layout: &UvLayout) -> Vec<String> {
     vec![
         "pip".into(),
         "install".into(),
@@ -283,9 +286,6 @@ pub fn uv_install_args(spec: &DriverSpec, layout: &UvLayout) -> Vec<String> {
         "--require-hashes".into(),
         "--only-binary".into(),
         ":all:".into(),
-        // exclude_newer 必填（parse_drivers 已校验为 RFC 3339）
-        "--exclude-newer".into(),
-        spec.exclude_newer.clone(),
         "-r".into(),
         layout.lock_file().display().to_string(),
     ]
@@ -439,6 +439,26 @@ pub(crate) fn ensure_installed_with_lock(
     install_locked(&uv_bin, &layout, spec, lock, &env, hooks)
 }
 
+/// 删掉整个驱动目录（不存在算成功）。Windows 上刚被 Job Object 结束的 uv / Python 可能还短暂占着文件，
+/// 删除失败时隔 200 ms 再试，最多 5 次（约 1 秒）；其他系统只删一次。
+fn remove_driver_dir(root: &Path) -> std::io::Result<()> {
+    let tries = if cfg!(windows) { 5 } else { 1 };
+    let mut n = 0;
+    loop {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                n += 1;
+                if n >= tries {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 /// 用已核对的 uv 按锁定清单安装：先整个删掉驱动目录，`uv venv` + `uv pip install --require-hashes`，
 /// 成功后写标记。任何一步失败（含哈希不符、插件停止）都删掉驱动目录，不留半装状态。
 pub(crate) fn install_locked(
@@ -452,7 +472,8 @@ pub(crate) fn install_locked(
     let uv_ver = spec.uv.as_ref().map(|u| u.version.as_str()).unwrap_or("");
     let pkgs = check_lock(spec, lock).map_err(|e| format!("内置锁定清单不可用：{e}"))?;
     // 上次没装完的整个删掉重来（venv 里有绝对路径，不能先装到临时目录再改名）
-    let _ = std::fs::remove_dir_all(&layout.root);
+    remove_driver_dir(&layout.root)
+        .map_err(|e| format!("删除上次未装完的 {} 失败：{e}", layout.root.display()))?;
     for d in [&layout.root, &layout.python_dir, &layout.cache_dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("建目录失败：{}：{e}", d.display()))?;
     }
@@ -484,13 +505,7 @@ pub(crate) fn install_locked(
         if (hooks.stopping)() {
             return Err("插件正在停止，已中止安装".to_string());
         }
-        run_uv(
-            uv_bin,
-            &uv_install_args(spec, layout),
-            env,
-            &layout.root,
-            hooks,
-        )?;
+        run_uv(uv_bin, &uv_install_args(layout), env, &layout.root, hooks)?;
         if !bin.exists() {
             return Err(format!("uv 安装完成，但没找到 {}", bin.display()));
         }
@@ -498,7 +513,7 @@ pub(crate) fn install_locked(
             .map_err(|e| format!("写安装标记失败：{e}"))
     })();
     if let Err(e) = res {
-        if let Err(re) = std::fs::remove_dir_all(&layout.root) {
+        if let Err(re) = remove_driver_dir(&layout.root) {
             crate::log_warn!("删除未装完的 {} 失败：{re}", layout.root.display());
         }
         return Err(e);
@@ -571,6 +586,112 @@ pub fn hash_mismatch_pkg(line: &str) -> Option<String> {
     (!pkg.is_empty()).then(|| pkg.to_string())
 }
 
+/// uv 报的一处哈希不符：包名版本、清单里的哈希、实际算出的哈希（十六进制，不带 `sha256:`）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HashMismatch {
+    pub pkg: String,
+    pub expected: Vec<String>,
+    pub computed: Option<String>,
+}
+
+/// 逐行解析 uv 输出里的哈希不符段落（uv 0.14）：
+///
+/// ```text
+///   cause: Hash mismatch for `pyflakes==3.2.0`
+///
+///          Expected:
+///            sha256:1111…
+///
+///          Computed:
+///            sha256:84b5…
+/// ```
+#[derive(Debug, Default)]
+pub struct MismatchParser {
+    pub found: Vec<HashMismatch>,
+    cur: Option<usize>,
+    /// 0 不在段落里，1 Expected，2 Computed
+    section: u8,
+}
+
+impl MismatchParser {
+    pub fn feed(&mut self, line: &str) {
+        if let Some(p) = hash_mismatch_pkg(line) {
+            let i = match self.found.iter().position(|m| m.pkg == p) {
+                Some(i) => i,
+                None => {
+                    self.found.push(HashMismatch {
+                        pkg: p,
+                        ..Default::default()
+                    });
+                    self.found.len() - 1
+                }
+            };
+            self.cur = Some(i);
+            self.section = 0;
+            return;
+        }
+        let Some(i) = self.cur else { return };
+        let t = line.trim();
+        match t {
+            "" => {}
+            "Expected:" => self.section = 1,
+            "Computed:" => self.section = 2,
+            _ => {
+                let h = t
+                    .strip_prefix("sha256:")
+                    .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                match (h, self.section) {
+                    (Some(h), 1) => {
+                        let m = &mut self.found[i];
+                        if !m.expected.iter().any(|x| x == h) {
+                            m.expected.push(h.to_string());
+                        }
+                    }
+                    (Some(h), 2) => self.found[i].computed = Some(h.to_string()),
+                    _ => {
+                        // 段落结束
+                        self.cur = None;
+                        self.section = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 「pkg（清单 sha256:前12位…，实际 sha256:前12位…）」，多处用顿号连接；清单里同一包有多个哈希时最多列 3 个。
+    pub fn summary(&self) -> String {
+        let p = |h: &str| format!("{}…", &h[..h.len().min(12)]);
+        self.found
+            .iter()
+            .map(|m| {
+                let mut parts = Vec::new();
+                if !m.expected.is_empty() {
+                    let mut e = m
+                        .expected
+                        .iter()
+                        .take(3)
+                        .map(|h| p(h))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if m.expected.len() > 3 {
+                        e.push_str(&format!(" 等 {} 个", m.expected.len()));
+                    }
+                    parts.push(format!("清单 sha256:{e}"));
+                }
+                if let Some(c) = &m.computed {
+                    parts.push(format!("实际 sha256:{}", p(c)));
+                }
+                if parts.is_empty() {
+                    m.pkg.clone()
+                } else {
+                    format!("{}（{}）", m.pkg, parts.join("，"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
 /// 运行 uv（工作目录 `cwd`），输出逐行交给 `hooks.line`；插件停止时结束 uv 进程。
 /// 失败时若输出里有哈希不符，错误写明是哪些包。
 fn run_uv(
@@ -628,14 +749,10 @@ fn run_uv(
     }
     drop(tx);
     let mut last: std::collections::VecDeque<String> = Default::default();
-    let mut mismatch: Vec<String> = Vec::new();
+    let mut mismatch = MismatchParser::default();
     let mut take_lines = |last: &mut std::collections::VecDeque<String>| {
         while let Ok(l) = rx.try_recv() {
-            if let Some(p) = hash_mismatch_pkg(&l) {
-                if !mismatch.contains(&p) {
-                    mismatch.push(p);
-                }
-            }
+            mismatch.feed(&l);
             let short: String = l.chars().take(500).collect();
             (hooks.line)(&short);
             last.push_back(short);
@@ -673,10 +790,10 @@ fn run_uv(
     take_lines(&mut last);
     if status.success() {
         Ok(())
-    } else if !mismatch.is_empty() {
+    } else if !mismatch.found.is_empty() {
         Err(format!(
             "uv 安装失败（{status}）：哈希与插件内置锁定清单不符的包：{}。PyPI 镜像或代理返回的文件和锁定的不一致，已删除未装完的文件；可换镜像或代理后在设置页重试",
-            mismatch.join("、")
+            mismatch.summary()
         ))
     } else {
         Err(format!(
@@ -946,7 +1063,7 @@ pub(crate) mod tests {
                 l.venv_dir.display().to_string()
             ]
         );
-        let a = uv_install_args(&spec(), &l);
+        let a = uv_install_args(&l);
         assert_eq!(
             a,
             vec![
@@ -957,12 +1074,12 @@ pub(crate) mod tests {
                 "--require-hashes".into(),
                 "--only-binary".into(),
                 ":all:".into(),
-                "--exclude-newer".into(),
-                spec().exclude_newer,
                 "-r".into(),
                 l.lock_file().display().to_string(),
             ]
         );
+        // 安装时不按上传时间过滤（HTML 镜像没有上传时间，M1）
+        assert!(!a.iter().any(|x| x.contains("exclude-newer")), "{a:?}");
         let fp = install_fingerprint(&spec(), WINDOWS_LOCK);
         assert!(
             fp.contains("windows-mcp==0.9.1 python 3.14 uv 0.14.0"),
@@ -1065,6 +1182,42 @@ pub(crate) mod tests {
             Some("pydantic-core==2.50.5")
         );
         assert_eq!(hash_mismatch_pkg("Resolved 83 packages"), None);
+    }
+
+    /// uv 0.14 的哈希不符输出：错误里带清单和实际哈希的前几位（S2）
+    #[test]
+    fn hash_mismatch_expected_computed_parsed() {
+        let out = format!(
+            "Resolved 1 package in 137ms\nerror: Failed to download `pyflakes==3.2.0`\n  cause: Hash mismatch for `pyflakes==3.2.0`\n\n         Expected:\n           sha256:{H1}\n           sha256:{H2}\n\n         Computed:\n           sha256:84b5be138a2dfbb40689ca07e2152deb896a65c3a3e24c251c5c62489568074a\nhint: something else\n"
+        );
+        let mut p = MismatchParser::default();
+        for l in out.lines() {
+            p.feed(l);
+        }
+        assert_eq!(
+            p.found,
+            vec![HashMismatch {
+                pkg: "pyflakes==3.2.0".into(),
+                expected: vec![H1.into(), H2.into()],
+                computed: Some(
+                    "84b5be138a2dfbb40689ca07e2152deb896a65c3a3e24c251c5c62489568074a".into()
+                ),
+            }]
+        );
+        assert_eq!(
+            p.summary(),
+            "pyflakes==3.2.0（清单 sha256:111111111111…/222222222222…，实际 sha256:84b5be138a2d…）"
+        );
+        // 只有 cause 行（老版本 uv 或输出被截断）时只写包名；hint 之后的 sha256 行不再算进去
+        let mut p = MismatchParser::default();
+        for l in [
+            "  cause: Hash mismatch for `a==1`",
+            "hint: x",
+            "  sha256:abcd",
+        ] {
+            p.feed(l);
+        }
+        assert_eq!(p.summary(), "a==1");
     }
 
     /// 模拟用户环境：旧代理、uv 的索引 / 离线 / 不校验主机、NO_PROXY（大小写混着）。
@@ -1431,7 +1584,7 @@ esac
         let args = std::fs::read_to_string(l.cache_dir.join("args.txt")).unwrap();
         let want = [
             uv_venv_args(&s, &l).join(" "),
-            uv_install_args(&s, &l).join(" "),
+            uv_install_args(&l).join(" "),
         ];
         assert_eq!(args.lines().collect::<Vec<_>>(), want, "{args}");
         assert!(args.contains("--require-hashes"));
@@ -1622,9 +1775,10 @@ esac
         (format!("{name}-1.0.0-py3-none-any.whl"), make_zip(&refs))
     }
 
-    /// 本机 PyPI 简单索引（PEP 691 JSON，带 upload-time 以便 --exclude-newer 生效）：
-    /// `/simple/<包>/` 和 `/files/<文件>`，支持 GET / HEAD。返回索引地址。
-    fn serve_index(wheels: Vec<(String, Vec<u8>)>) -> String {
+    /// 本机 PyPI 简单索引：`/simple/<包>/` 和 `/files/<文件>`，支持 GET / HEAD。返回索引地址。
+    /// `html` 为假时给 PEP 691 JSON（带 `upload-time`，如 PyPI、清华镜像）；
+    /// 为真时给 PEP 503 HTML（只有链接和 `#sha256=`，没有上传时间，如阿里云、腾讯云镜像）。
+    fn serve_index(wheels: Vec<(String, Vec<u8>)>, html: bool) -> String {
         use sha2::{Digest, Sha256};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -1649,6 +1803,15 @@ esac
                         .iter()
                         .find(|(f, _)| f.starts_with(&format!("{pkg}-")))
                     {
+                        Some((f, d)) if html => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<!DOCTYPE html>\n<html><body>\n<a href=\"/files/{f}#sha256={}\">{f}</a><br/>\n</body></html>\n",
+                                hex::encode(Sha256::digest(d))
+                            )
+                            .into_bytes(),
+                        ),
                         Some((f, d)) => (
                             "200 OK",
                             "application/vnd.pypi.simple.v1+json",
@@ -1689,12 +1852,11 @@ esac
         format!("http://{addr}/simple")
     }
 
-    /// 用真 uv 按锁定清单装：清单里依赖的哈希改错 → 失败、错误写明那个包、驱动目录不残留；
-    /// 改回正确的清单 → 装上，入口程序能跑。
+    /// 用真 uv 按锁定清单装：清单里依赖的哈希改错 → 失败、错误写明那个包和哈希前几位、驱动目录不残留；
+    /// 改回正确的清单 → 装上，入口程序能跑。JSON 索引（带上传时间）和 HTML 索引（没有上传时间，M1）各跑一遍。
     /// uv 由 `LOKI_CUA_TEST_UV` 给，Python 由 `LOKI_CUA_TEST_PYTHON` 给（CI 三端都设，没设时 CI 下直接失败）。
     #[test]
     fn real_uv_lock_hash_mismatch_then_ok() {
-        use sha2::{Digest, Sha256};
         let (Ok(uv), Ok(py)) = (
             std::env::var("LOKI_CUA_TEST_UV"),
             std::env::var("LOKI_CUA_TEST_PYTHON"),
@@ -1706,17 +1868,23 @@ esac
             eprintln!("本机没设 LOKI_CUA_TEST_UV / LOKI_CUA_TEST_PYTHON，不跑真 uv 测试");
             return;
         };
+        real_uv_round(&uv, &py, false);
+        real_uv_round(&uv, &py, true);
+    }
+
+    fn real_uv_round(uv: &str, py: &str, html: bool) {
+        use sha2::{Digest, Sha256};
         let app = make_wheel("lokilockapp", &["lokilockdep==1.0.0"], true);
         let dep = make_wheel("lokilockdep", &[], false);
         let h = |d: &[u8]| hex::encode(Sha256::digest(d));
-        let index = serve_index(vec![app.clone(), dep.clone()]);
+        let index = serve_index(vec![app.clone(), dep.clone()], html);
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec();
         s.driver = "lokilockapp".into();
         s.package = "lokilockapp".into();
         s.version = "1.0.0".into();
         s.bin = "lokilockapp".into();
-        s.python = py;
+        s.python = py.to_string();
         let good = test_lock(
             &s,
             &format!(
@@ -1738,20 +1906,26 @@ esac
         );
         let lines = std::sync::Mutex::new(vec![]);
         let e = with_hooks(&lines, |hk| {
-            install_locked(Path::new(&uv), &layout, &s, &bad, &env, hk)
+            install_locked(Path::new(uv), &layout, &s, &bad, &env, hk)
         })
         .unwrap_err();
+        // 错误里有包名，以及清单里的和实际下载到的哈希前几位（S2）
+        let want = format!(
+            "lokilockdep==1.0.0（清单 sha256:{}…，实际 sha256:{}…）",
+            &H1[..12],
+            &h(&dep.1)[..12]
+        );
         assert!(
-            e.contains("哈希") && e.contains("lokilockdep==1.0.0"),
-            "{e}\n{:?}",
+            e.contains("哈希") && e.contains(&want),
+            "html={html}: {e}\n{:?}",
             lines.lock().unwrap()
         );
         assert!(!layout.root.exists(), "哈希不符后不应留下驱动目录");
         assert!(!layout.marker().exists());
         let bin = with_hooks(&lines, |hk| {
-            install_locked(Path::new(&uv), &layout, &s, &good, &env, hk)
+            install_locked(Path::new(uv), &layout, &s, &good, &env, hk)
         })
-        .unwrap_or_else(|e| panic!("{e}\n{:?}", lines.lock().unwrap()));
+        .unwrap_or_else(|e| panic!("html={html}: {e}\n{:?}", lines.lock().unwrap()));
         assert_eq!(bin, layout.driver_bin(&s));
         assert_eq!(
             std::fs::read_to_string(layout.marker()).unwrap(),

@@ -40,13 +40,13 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
   按插件内置的哈希锁定清单装 windows-mcp 0.9.1 及全部依赖（`uv pip install --require-hashes`，见下文「依赖哈希锁定」）。
   Python 3.14 由 uv 下载管理，首次约百 MB，慢网要几分钟，期间 `driver_state` 为 `downloading`，设置页显示当前步骤和 uv 的输出。
 - uv、windows-mcp（`drivers/windows-mcp/<版本>/venv/`）、Python、uv 缓存全部装在数据目录的 `drivers/` 下（`UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR`），
-  不改 PATH、不写注册表、不读用户的 uv 配置，不影响这台电脑上已有的 Python / uv。依赖只取 `drivers.toml` 里 `exclude_newer` 以前发布的版本，每次装出来一样。
+  不改 PATH、不写注册表、不读用户的 uv 配置，不影响这台电脑上已有的 Python / uv。每个包的版本和哈希都由锁定清单写死，每次装出来一样（`drivers.toml` 的 `exclude_newer` 只用于生成清单，安装时不按上传时间过滤，所以只提供 HTML 页面、没有上传时间的镜像也能用）。
 - 不继承用户环境里的 `UV_*`（如 `UV_INDEX_URL`、`UV_DEFAULT_INDEX`、`UV_OFFLINE`）和 `NO_PROXY` / `no_proxy`：启动 uv 前全部清掉，只留插件自己设的。
-- 可选 **PyPI 镜像**（设置页「下载代理」一节，如 `https://pypi.tuna.tsinghua.edu.cn/simple`）：填了就以 `UV_DEFAULT_INDEX` 传给 uv，不填用官方 PyPI。国内网络通常需要填。
+- 可选 **PyPI 镜像**（设置页「下载代理」一节，如 `https://pypi.tuna.tsinghua.edu.cn/simple`、`https://mirrors.aliyun.com/pypi/simple`）：填了就以 `UV_DEFAULT_INDEX` 传给 uv，不填用官方 PyPI。国内网络通常需要填。
 - **依赖哈希锁定**：windows-mcp 及全部依赖（83 个包）的版本和 SHA-256 写在 `locks/windows-x64.txt`，编译进插件，Windows 发布包里也附一份（`windows-mcp.lock.txt`）。
   安装时 `uv pip install --require-hashes --only-binary :all: -r <清单>`：每个包都必须在清单里且哈希对得上，只装 wheel、不在本机跑构建脚本。
   用户填的 PyPI 镜像或被劫持的代理返回了不一样的文件时，安装失败，已装的部分整个删掉（不留半装的环境），驱动进入可重试的 `download_failed`，
-  错误写明是哪个包（如「哈希与插件内置锁定清单不符的包：pywin32==312」）；换镜像或代理后在设置页重试即可。依赖被 PyPI yank 后照样按清单装同一版本。
+  错误写明是哪个包以及清单和实际文件的哈希前几位（如「哈希与插件内置锁定清单不符的包：pywin32==312（清单 sha256:1a2b3c4d5e6f…，实际 sha256:0f9e8d7c6b5a…）」）；换镜像或代理后在设置页重试即可。依赖被 PyPI yank 后照样按清单装同一版本。
 - 停止插件时 uv 和它拉起的 Python 等子进程一起结束（Job Object），不会留下半装的进程。
 - 下载代理（见下文）同样传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），PyPI 下载也走它；GitHub 镜像前缀同时用于 uv 本身和 Python 的下载（`UV_PYTHON_INSTALL_MIRROR`）。
 - 插件要在**已登录的桌面会话**里运行。以服务或 SYSTEM 计划任务方式运行时进程在 session 0，没有桌面，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
@@ -180,9 +180,9 @@ cargo clippy --all-targets -- -D warnings
 （单测 `embedded_lock_matches_drivers_toml` 核对清单开头的包名版本、Python、平台、解析截止时间和正文里的本包版本，对不上就失败）：
 
 1. 改 `drivers.toml`（升级 windows-mcp 时一般把 `exclude_newer` 也挪到新版本发布之后的某个时间点）。
-2. 装好 uv（版本与 `drivers.toml` 里 `[windows-x64.uv]` 相同为宜），运行 `cargo run --example lock_windows`（或 `-- <uv 程序路径>`）。
-   它按 `drivers.toml` 执行 `uv pip compile - --generate-hashes --only-binary :all: --python-version <python> --python-platform x86_64-pc-windows-msvc --exclude-newer <exclude_newer>`，
-   加上说明行写入 `locks/windows-x64.txt`，并先自检一遍。不读用户的 uv 配置和 `UV_DEFAULT_INDEX` 等索引变量（从官方 PyPI 解析）。
+2. 装好与 `drivers.toml` 里 `[windows-x64.uv]` 同一版本的 uv（版本不同会拒绝生成），运行 `cargo run --example lock_windows`（或 `-- <uv 程序路径>`）。
+   它按 `drivers.toml` 执行 `uv pip compile - --generate-hashes --only-binary :all: --python-version <python> --python-platform x86_64-pc-windows-msvc --exclude-newer <exclude_newer> --default-index https://pypi.org/simple`，
+   加上说明行写入 `locks/windows-x64.txt`，并先自检一遍。不读 uv 配置文件，环境里继承的 `UV_*` 全部清掉，固定从官方 PyPI 解析。
 3. `cargo test`，把 `drivers.toml` 和 `locks/windows-x64.txt` 一起提交；CI 的 Windows 冒烟会从零按新清单装一遍并核对装上的包与清单一致。
 - 开发调试可用 `LOKI_CUA_DRIVER_BIN=<驱动程序>`（参数用 `LOKI_CUA_DRIVER_ARGS`，默认 `mcp`）跳过下载、直接用本地驱动。
 
