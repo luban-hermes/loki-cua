@@ -706,6 +706,127 @@ async fn settings_cross_site_protection() {
     s.stop().await;
 }
 
+/// 原始 TCP：同一条连接上先发一个会被拒绝的请求（请求头先发，`delay` 后再发请求体），
+/// 再发一个正常的 `GET /api/settings/state`（`Connection: close`），返回读到的全部响应文本。
+///
+/// 服务端拒绝前必须读完请求体：否则 hyper 只试读一次请求体，没读到就关连接，晚到的请求体
+/// 让对端回 RST，客户端读响应可能失败（macOS 上 ureq 读头时 setsockopt 返回 EINVAL，#2001），
+/// 第二个请求也拿不到响应。
+fn rejected_then_reused(port: u16, head: String, body: &'static str, delay: Duration) -> String {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_nodelay(true).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = format!(
+        "{head}Host: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    c.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(delay);
+    // 连接已被关掉时写可能失败；不在这里断言，看后面读到什么
+    let _ = c.write_all(body.as_bytes());
+    let _ = c.write_all(
+        format!(
+            "GET /api/settings/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) => {
+                out.extend_from_slice(format!("\n<读失败：{e}>").as_bytes());
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 响应文本里依次出现的状态码。
+fn statuses(text: &str) -> Vec<u16> {
+    text.match_indices("HTTP/1.1 ")
+        .filter_map(|(i, _)| text.get(i + 9..i + 12)?.parse().ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_settings_request_drains_body_and_keeps_connection() {
+    let s = start(Opts::default()).await;
+    let port = s.addr.port();
+    let delay = Duration::from_millis(300);
+    let cases: Vec<(&str, String, &'static str, u16)> = vec![
+        (
+            "跨站 Origin 改白名单",
+            "PUT /api/settings/allowlist HTTP/1.1\r\nOrigin: http://evil.example\r\nX-Loki-CUA: 1\r\nContent-Type: application/json\r\n".into(),
+            r#"{"lines":[]}"#,
+            403,
+        ),
+        (
+            "缺自定义头建令牌",
+            "POST /api/settings/tokens HTTP/1.1\r\nContent-Type: application/json\r\n".into(),
+            r#"{"name":"x"}"#,
+            403,
+        ),
+        (
+            "表单方式建令牌",
+            "POST /api/settings/tokens HTTP/1.1\r\nX-Loki-CUA: 1\r\nContent-Type: application/x-www-form-urlencoded\r\n".into(),
+            "name=x",
+            415,
+        ),
+        (
+            "跨站 Origin 停止插件",
+            "POST /shutdown HTTP/1.1\r\nOrigin: http://192.0.2.10\r\nContent-Type: application/json\r\n".into(),
+            "{}",
+            403,
+        ),
+    ];
+    for (name, head, body, want) in cases {
+        let text =
+            tokio::task::spawn_blocking(move || rejected_then_reused(port, head, body, delay))
+                .await
+                .unwrap();
+        assert_eq!(
+            statuses(&text),
+            vec![want, 200],
+            "{name}：拒绝后连接应保持可用、第二个请求正常返回；实际响应：\n{text}"
+        );
+    }
+    assert!(!s.st.is_shutting_down());
+    s.stop().await;
+}
+
+/// 临时（#2001 取证，修复提交里删掉）：拒绝后请求体晚到 → 连接被对端重置 →
+/// 再调 setsockopt（ureq 每次读前都设读超时）看返回什么。macOS 上预期 EINVAL。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn tmp_2001_einval_demo() {
+    let s = start(Opts::default()).await;
+    let port = s.addr.port();
+    let r = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_nodelay(true).unwrap();
+        let body = r#"{"lines":[]}"#;
+        let head = format!("PUT /api/settings/allowlist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nX-Loki-CUA: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        c.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let w = c.write_all(body.as_bytes());
+        std::thread::sleep(Duration::from_millis(300));
+        let t = c.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 4096];
+        let rd = c.read(&mut buf).map(|n| String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string());
+        format!("write_body={w:?} set_read_timeout={t:?} read={rd:?}")
+    })
+    .await
+    .unwrap();
+    eprintln!("TMP2001 {} {r}", std::env::consts::OS);
+    s.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_rejects_non_loopback() {
     let ips = loki_cua::netinfo::lan_ips();

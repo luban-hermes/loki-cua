@@ -1,0 +1,44 @@
+# 临时（#2001）：macOS 上只跑 settings_cross_site_protection 50 次。合并前从分支删掉。
+name: tmp-2001-loop
+
+on:
+  push:
+    branches: [2001-cross-site-flaky]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-2001-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loop:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+      - name: 编译测试
+        run: cargo test --locked --test http --no-run
+      - name: 取证：拒绝后请求体晚到，setsockopt 返回什么
+        continue-on-error: true
+        run: cargo test --locked --test http tmp_2001_einval_demo -- --ignored --nocapture --exact
+      - name: 回归：拒绝前读完请求体、连接可复用
+        continue-on-error: true
+        run: cargo test --locked --test http rejected_settings_request_drains_body_and_keeps_connection -- --exact
+      - name: settings_cross_site_protection × 50
+        run: |
+          fail=0
+          for i in $(seq 1 50); do
+            if cargo test --locked --test http settings_cross_site_protection -- --exact > out.txt 2>&1; then
+              echo "第 $i 次：通过"
+            else
+              fail=$((fail+1)); echo "第 $i 次：失败"; grep -E "panicked|请求失败|os error" out.txt || true
+            fi
+          done
+          echo "结果：50 次中失败 $fail 次"
+          test "$fail" -eq 0
