@@ -1456,6 +1456,35 @@ pub(crate) mod tests {
         format!("http://{addr}/uv.zip")
     }
 
+    /// 在单独的子进程里跑一条用例（只跑这一条、单线程），用于「解出假 uv 后立即执行」的用例（#2016）。
+    ///
+    /// cargo test 多线程并行时，别的用例线程 fork 出的子进程会继承本进程正在写 uv 的写句柄
+    /// （O_CLOEXEC 要到子进程 exec 时才关），这时执行刚解出的 uv 会得到 ETXTBSY（Text file busy）。
+    /// 解出 uv 的是被测的生产代码（[`extract_zip_entry`]），不能改由子进程写出；
+    /// 子进程里只有这一条用例、没有别的线程 fork，uv 写完关闭后就没有任何写句柄，再执行。
+    #[cfg(unix)]
+    fn in_own_process(name: &str, body: impl FnOnce()) {
+        const KEY: &str = "LOKI_CUA_TEST_OWN_PROCESS";
+        if std::env::var(KEY).as_deref() == Ok(name) {
+            body();
+            return;
+        }
+        let full = format!("drivers::windows::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(KEY, name)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "子进程里的 {full} 没有通过（{}）：\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// 测试用回调：记下步骤和输出行，不中止。
     fn with_hooks<R>(lines: &std::sync::Mutex<Vec<String>>, f: impl FnOnce(&Hooks) -> R) -> R {
         let progress = |_: u64, _: Option<u64>| {};
@@ -1549,105 +1578,107 @@ esac
     #[cfg(unix)]
     #[test]
     fn uv_install_flow_with_fake_uv() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = fake_uv_spec();
-        let lock = fake_lock(&s);
-        let lines = std::sync::Mutex::new(vec![]);
-        let bin = with_hooks(&lines, |h| {
-            ensure_installed_with_lock(
-                dir.path(),
-                &s,
-                &lock,
-                &Effective::Direct,
-                "https://ghfast.top/",
-                "https://pypi.tuna.tsinghua.edu.cn/simple",
-                h,
-            )
-        })
-        .unwrap();
-        let l = UvLayout::new(dir.path(), &s);
-        assert_eq!(bin, l.driver_bin(&s));
-        assert!(bin.exists());
-        assert_eq!(
-            std::fs::read_to_string(l.marker()).unwrap(),
-            install_fingerprint(&s, &lock)
-        );
-        assert_eq!(
-            std::fs::read_to_string(l.uv_dir.join(".sha256")).unwrap(),
-            s.uv.as_ref().unwrap().sha256
-        );
-        // 交给 uv 的清单就是内置的那份
-        assert_eq!(
-            std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
-            lock
-        );
-        let args = std::fs::read_to_string(l.cache_dir.join("args.txt")).unwrap();
-        let want = [
-            uv_venv_args(&s, &l).join(" "),
-            uv_install_args(&l).join(" "),
-        ];
-        assert_eq!(args.lines().collect::<Vec<_>>(), want, "{args}");
-        assert!(args.contains("--require-hashes"));
-        let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
-        assert!(
-            env.contains(&format!("UV_CACHE_DIR={}", l.cache_dir.display())),
-            "{env}"
-        );
-        assert!(env.contains("UV_PYTHON_INSTALL_MIRROR=https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"));
-        // 插件设置「PyPI 镜像」以 UV_DEFAULT_INDEX 传给 uv
-        assert!(env
-            .lines()
-            .any(|x| x == "UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple"));
-        let got = lines.lock().unwrap().clone();
-        assert!(got.iter().any(|x| x == "Resolved 2 packages"), "{got:?}");
-        assert!(got
-            .iter()
-            .any(|x| x.starts_with("stage:正在下载 uv 0.14.0")));
-        assert!(got
-            .iter()
-            .any(|x| x.starts_with("stage:正在用 uv 0.14.0") && x.contains("2 个包")));
-        // 第二次：已装好，不再下载（地址改成连不上的也没关系）
-        s.uv.as_mut().unwrap().url = "http://192.0.2.1:9/uv.zip".into();
-        assert_eq!(
-            with_hooks(&lines, |h| ensure_installed_with_lock(
-                dir.path(),
-                &s,
-                &lock,
-                &Effective::Direct,
-                "",
-                "",
-                h
-            ))
-            .unwrap(),
-            bin
-        );
-        // 清单变了（标记对不上）：重新安装；uv 已在，不下载；代理传给 uv
-        let lock2 = lock.replace(H1, H2);
-        let proxy = "http://192.0.2.10:3128".to_string();
-        with_hooks(&lines, |h| {
-            ensure_installed_with_lock(
-                dir.path(),
-                &s,
-                &lock2,
-                &Effective::Url(proxy.clone()),
-                "",
-                "",
-                h,
-            )
-        })
-        .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
-            lock2
-        );
-        let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
-        for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
-            assert!(
-                env.lines().any(|x| x == format!("{k}={proxy}")),
-                "{k}: {env}"
+        in_own_process("uv_install_flow_with_fake_uv", || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = fake_uv_spec();
+            let lock = fake_lock(&s);
+            let lines = std::sync::Mutex::new(vec![]);
+            let bin = with_hooks(&lines, |h| {
+                ensure_installed_with_lock(
+                    dir.path(),
+                    &s,
+                    &lock,
+                    &Effective::Direct,
+                    "https://ghfast.top/",
+                    "https://pypi.tuna.tsinghua.edu.cn/simple",
+                    h,
+                )
+            })
+            .unwrap();
+            let l = UvLayout::new(dir.path(), &s);
+            assert_eq!(bin, l.driver_bin(&s));
+            assert!(bin.exists());
+            assert_eq!(
+                std::fs::read_to_string(l.marker()).unwrap(),
+                install_fingerprint(&s, &lock)
             );
-        }
-        assert!(!env.contains("UV_PYTHON_INSTALL_MIRROR"));
+            assert_eq!(
+                std::fs::read_to_string(l.uv_dir.join(".sha256")).unwrap(),
+                s.uv.as_ref().unwrap().sha256
+            );
+            // 交给 uv 的清单就是内置的那份
+            assert_eq!(
+                std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
+                lock
+            );
+            let args = std::fs::read_to_string(l.cache_dir.join("args.txt")).unwrap();
+            let want = [
+                uv_venv_args(&s, &l).join(" "),
+                uv_install_args(&l).join(" "),
+            ];
+            assert_eq!(args.lines().collect::<Vec<_>>(), want, "{args}");
+            assert!(args.contains("--require-hashes"));
+            let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
+            assert!(
+                env.contains(&format!("UV_CACHE_DIR={}", l.cache_dir.display())),
+                "{env}"
+            );
+            assert!(env.contains("UV_PYTHON_INSTALL_MIRROR=https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"));
+            // 插件设置「PyPI 镜像」以 UV_DEFAULT_INDEX 传给 uv
+            assert!(env
+                .lines()
+                .any(|x| x == "UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple"));
+            let got = lines.lock().unwrap().clone();
+            assert!(got.iter().any(|x| x == "Resolved 2 packages"), "{got:?}");
+            assert!(got
+                .iter()
+                .any(|x| x.starts_with("stage:正在下载 uv 0.14.0")));
+            assert!(got
+                .iter()
+                .any(|x| x.starts_with("stage:正在用 uv 0.14.0") && x.contains("2 个包")));
+            // 第二次：已装好，不再下载（地址改成连不上的也没关系）
+            s.uv.as_mut().unwrap().url = "http://192.0.2.1:9/uv.zip".into();
+            assert_eq!(
+                with_hooks(&lines, |h| ensure_installed_with_lock(
+                    dir.path(),
+                    &s,
+                    &lock,
+                    &Effective::Direct,
+                    "",
+                    "",
+                    h
+                ))
+                .unwrap(),
+                bin
+            );
+            // 清单变了（标记对不上）：重新安装；uv 已在，不下载；代理传给 uv
+            let lock2 = lock.replace(H1, H2);
+            let proxy = "http://192.0.2.10:3128".to_string();
+            with_hooks(&lines, |h| {
+                ensure_installed_with_lock(
+                    dir.path(),
+                    &s,
+                    &lock2,
+                    &Effective::Url(proxy.clone()),
+                    "",
+                    "",
+                    h,
+                )
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(l.cache_dir.join("lock-seen.txt")).unwrap(),
+                lock2
+            );
+            let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
+            for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+                assert!(
+                    env.lines().any(|x| x == format!("{k}={proxy}")),
+                    "{k}: {env}"
+                );
+            }
+            assert!(!env.contains("UV_PYTHON_INSTALL_MIRROR"));
+        });
     }
 
     /// uv 报某个包哈希不符：错误写明是哪个包，驱动目录整个删掉（不留半装的 venv、不写标记）；
@@ -1655,33 +1686,35 @@ esac
     #[cfg(unix)]
     #[test]
     fn uv_hash_mismatch_names_package_and_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = fake_uv_spec();
-        let lock = fake_lock(&s);
-        let l = UvLayout::new(dir.path(), &s);
-        std::fs::create_dir_all(&l.cache_dir).unwrap();
-        std::fs::write(l.cache_dir.join("mismatch"), "pywin32==312").unwrap();
-        let lines = std::sync::Mutex::new(vec![]);
-        let e = with_hooks(&lines, |h| {
-            ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
-        })
-        .unwrap_err();
-        assert!(e.contains("哈希") && e.contains("pywin32==312"), "{e}");
-        assert!(!l.root.exists(), "未装完的驱动目录应删掉");
-        assert!(!l.marker().exists());
-        // uv 本身已核对过，保留，重试时不用再下
-        assert!(l.uv_bin(&s).exists());
-        std::fs::write(l.cache_dir.join("mismatch"), "").unwrap();
-        let bin = with_hooks(&lines, |h| {
-            ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
-        })
-        .unwrap();
-        assert!(bin.exists());
-        assert!(!l.venv_scripts().join("half-installed").exists());
-        assert_eq!(
-            std::fs::read_to_string(l.marker()).unwrap(),
-            install_fingerprint(&s, &lock)
-        );
+        in_own_process("uv_hash_mismatch_names_package_and_leaves_nothing", || {
+            let dir = tempfile::tempdir().unwrap();
+            let s = fake_uv_spec();
+            let lock = fake_lock(&s);
+            let l = UvLayout::new(dir.path(), &s);
+            std::fs::create_dir_all(&l.cache_dir).unwrap();
+            std::fs::write(l.cache_dir.join("mismatch"), "pywin32==312").unwrap();
+            let lines = std::sync::Mutex::new(vec![]);
+            let e = with_hooks(&lines, |h| {
+                ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
+            })
+            .unwrap_err();
+            assert!(e.contains("哈希") && e.contains("pywin32==312"), "{e}");
+            assert!(!l.root.exists(), "未装完的驱动目录应删掉");
+            assert!(!l.marker().exists());
+            // uv 本身已核对过，保留，重试时不用再下
+            assert!(l.uv_bin(&s).exists());
+            std::fs::write(l.cache_dir.join("mismatch"), "").unwrap();
+            let bin = with_hooks(&lines, |h| {
+                ensure_installed_with_lock(dir.path(), &s, &lock, &Effective::Direct, "", "", h)
+            })
+            .unwrap();
+            assert!(bin.exists());
+            assert!(!l.venv_scripts().join("half-installed").exists());
+            assert_eq!(
+                std::fs::read_to_string(l.marker()).unwrap(),
+                install_fingerprint(&s, &lock)
+            );
+        });
     }
 
     /// 内置清单与 drivers.toml 对不上：不下载 uv、不安装，直接报错。
@@ -1706,25 +1739,27 @@ esac
     #[cfg(unix)]
     #[test]
     fn uv_failure_reported() {
-        use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir().unwrap();
-        let script = b"#!/bin/sh\necho 'error: Failed to fetch: https://pypi.org/simple/windows-mcp/' >&2\nexit 2\n";
-        let z = make_zip(&[("uv", script, true)]);
-        let mut s = spec();
-        s.uv.as_mut().unwrap().sha256 = hex::encode(Sha256::digest(&z));
-        s.uv.as_mut().unwrap().url = serve_bytes(z);
-        let lines = std::sync::Mutex::new(vec![]);
-        let e = with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s, &Effective::Direct, "", "", h)
-        })
-        .unwrap_err();
-        assert!(
-            e.contains("uv 安装失败") && e.contains("Failed to fetch"),
-            "{e}"
-        );
-        let l = UvLayout::new(dir.path(), &s);
-        assert!(!l.marker().exists());
-        assert!(!l.root.exists());
+        in_own_process("uv_failure_reported", || {
+            use sha2::{Digest, Sha256};
+            let dir = tempfile::tempdir().unwrap();
+            let script = b"#!/bin/sh\necho 'error: Failed to fetch: https://pypi.org/simple/windows-mcp/' >&2\nexit 2\n";
+            let z = make_zip(&[("uv", script, true)]);
+            let mut s = spec();
+            s.uv.as_mut().unwrap().sha256 = hex::encode(Sha256::digest(&z));
+            s.uv.as_mut().unwrap().url = serve_bytes(z);
+            let lines = std::sync::Mutex::new(vec![]);
+            let e = with_hooks(&lines, |h| {
+                ensure_installed(dir.path(), &s, &Effective::Direct, "", "", h)
+            })
+            .unwrap_err();
+            assert!(
+                e.contains("uv 安装失败") && e.contains("Failed to fetch"),
+                "{e}"
+            );
+            let l = UvLayout::new(dir.path(), &s);
+            assert!(!l.marker().exists());
+            assert!(!l.root.exists());
+        });
     }
 
     // ---- 真 uv：本机 PyPI 索引 + 两个测试 wheel（#2011 验收：哈希改错失败且无残留，改回能装上）----
