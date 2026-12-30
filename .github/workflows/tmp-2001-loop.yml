@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: tmp-2001-${{ github.ref }}
-  cancel-in-progress: true
+  group: tmp-2001-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   loop:

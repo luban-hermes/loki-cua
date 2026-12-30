@@ -795,6 +795,28 @@ async fn rejected_settings_request_drains_body_and_keeps_connection() {
             "{name}：拒绝后连接应保持可用、第二个请求正常返回；实际响应：\n{text}"
         );
     }
+    // 声明的请求体超过上限：不读，回 413 并说明要断开
+    let text = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let head = format!(
+            "POST /api/settings/tokens HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Loki-CUA: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            loki_cua::server::MAX_BODY_BYTES + 1
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    })
+    .await
+    .unwrap();
+    assert_eq!(statuses(&text), vec![413], "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("connection: close"),
+        "{text}"
+    );
+    assert!(text.contains("payload_too_large"), "{text}");
     assert!(!s.st.is_shutting_down());
     s.stop().await;
 }
