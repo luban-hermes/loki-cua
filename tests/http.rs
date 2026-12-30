@@ -938,11 +938,11 @@ async fn proxy_and_listen_settings() {
     assert_eq!(r.status, 200, "{}", r.body);
     let st = s.api("GET", "/state", None).await.json();
     assert_eq!(st["proxy"]["mode"], "manual");
-    assert_eq!(st["proxy"]["manual_url"], "socks5://u:***@192.0.2.12:1080");
+    assert_eq!(st["proxy"]["manual_url"], "socks5://***@192.0.2.12:1080");
     assert_eq!(st["proxy"]["detected"]["source"], "手动");
     assert!(!s.api("GET", "/state", None).await.body.contains("secret"));
     // 回传打码地址时保留原密码
-    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://u:***@192.0.2.12:1080", "github_mirror": ""}))).await;
+    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://***@192.0.2.12:1080", "github_mirror": ""}))).await;
     assert_eq!(r.status, 200);
     assert_eq!(
         Config::load(&s.st.paths.config())

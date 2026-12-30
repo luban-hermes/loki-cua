@@ -361,7 +361,7 @@ async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) ->
     let current = st.cfg.read().unwrap().proxy.clone();
     // 页面回显的是打码地址；没改（仍含 ***）就保留原地址
     let manual_url = match b.manual_url {
-        Some(u) if u.contains(":***@") => current.manual_url.clone(),
+        Some(u) if u.contains("***@") => current.manual_url.clone(),
         Some(u) => u.trim().to_string(),
         None => current.manual_url.clone(),
     };

@@ -46,12 +46,11 @@ pub fn validate_manual_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置页显示用：把 `user:pass@` 里的密码换成 `***`。
+/// 设置页、日志显示用：用户名和密码都换成 `***`（有的代理把令牌放在用户名里）。
 pub fn mask_url(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://") {
-        if let Some((cred, host)) = rest.rsplit_once('@') {
-            let user = cred.split(':').next().unwrap_or("");
-            return format!("{scheme}://{user}:***@{host}");
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host}");
         }
     }
     url.to_string()
@@ -571,7 +570,8 @@ mod tests {
         assert!(validate_manual_url("http://:80").is_err());
         assert!(validate_manual_url("ftp://a:1").is_err());
         assert!(validate_manual_url("http://a:99999").is_err());
-        assert_eq!(mask_url("socks5://u:secret@h:1"), "socks5://u:***@h:1");
+        assert_eq!(mask_url("socks5://u:secret@h:1"), "socks5://***@h:1");
+        assert_eq!(mask_url("http://longusertoken@h:1"), "http://***@h:1");
         assert_eq!(mask_url("http://h:1"), "http://h:1");
     }
 
@@ -586,6 +586,6 @@ mod tests {
         c.manual_url = "http://u:pw@h:3128".into();
         let (e, d) = effective(&c);
         assert_eq!(e, Effective::Url("http://u:pw@h:3128".into()));
-        assert_eq!(d.url.as_deref(), Some("http://u:***@h:3128"));
+        assert_eq!(d.url.as_deref(), Some("http://***@h:3128"));
     }
 }
