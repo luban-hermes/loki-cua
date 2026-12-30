@@ -27,6 +27,10 @@ pub struct ProxyConfig {
     /// GitHub 下载镜像前缀，如 `https://ghfast.top/`，只加在 github.com 的下载地址前
     #[serde(default)]
     pub github_mirror: String,
+    /// PyPI 镜像（Windows 装 windows-mcp 用），如 `https://pypi.tuna.tsinghua.edu.cn/simple`；
+    /// 空 = 官方 PyPI。插件以 `UV_DEFAULT_INDEX` 传给 uv
+    #[serde(default)]
+    pub pypi_mirror: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +130,9 @@ impl Config {
         }
         if !self.proxy.github_mirror.is_empty() {
             crate::download::validate_mirror(&self.proxy.github_mirror)?;
+        }
+        if !self.proxy.pypi_mirror.is_empty() {
+            crate::download::validate_pypi_mirror(&self.proxy.pypi_mirror)?;
         }
         let mut names = std::collections::HashSet::new();
         for t in &self.tokens {

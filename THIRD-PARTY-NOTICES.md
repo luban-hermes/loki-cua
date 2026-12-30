@@ -8,14 +8,19 @@ GitHub Releases at runtime. Each is used under its own license.
 
 ## CUA 驱动与工具 / Drivers and tools
 
-| 组件 | 系统 | 仓库 | 许可 | 版权 |
-|---|---|---|---|---|
-| agent-desktop | Linux | https://github.com/vercel-labs/agent-desktop | Apache-2.0（[LICENSE](https://github.com/vercel-labs/agent-desktop/blob/main/LICENSE)） | vercel-labs/agent-desktop 的作者与贡献者 |
-| Windows-MCP | Windows | https://github.com/CursorTouch/Windows-MCP | MIT（[LICENSE.md](https://github.com/CursorTouch/Windows-MCP/blob/main/LICENSE.md)） | Copyright (c) 2025 JEOMON GEORGE |
-| Cua Driver（trycua/cua，只用核心，不含 AGPL 的 cua-perception、cua-som） | macOS | https://github.com/trycua/cua | MIT（[LICENSE.md](https://github.com/trycua/cua/blob/main/LICENSE.md)） | Copyright (c) 2025 Cua AI, Inc. |
-| uv（Windows 上用于安装 Windows-MCP 与其 Python） | Windows | https://github.com/astral-sh/uv | MIT OR Apache-2.0（[LICENSE-MIT](https://github.com/astral-sh/uv/blob/main/LICENSE-MIT)、[LICENSE-APACHE](https://github.com/astral-sh/uv/blob/main/LICENSE-APACHE)） | Copyright (c) 2025-2026 Astral Software Inc.; Copyright (c) 2026 OpenAI |
+| 组件 | 系统 | 锁定版本 | 仓库 | 许可 | 版权 |
+|---|---|---|---|---|---|
+| agent-desktop | Linux | v1.4.1 | https://github.com/vercel-labs/agent-desktop | Apache-2.0（[LICENSE](https://github.com/vercel-labs/agent-desktop/blob/main/LICENSE)） | vercel-labs/agent-desktop 的作者与贡献者 |
+| Windows-MCP（PyPI `windows-mcp`） | Windows | 0.9.1 | https://github.com/CursorTouch/Windows-MCP | MIT（[LICENSE.md](https://github.com/CursorTouch/Windows-MCP/blob/main/LICENSE.md)） | Copyright (c) 2025 JEOMON GEORGE |
+| uv（Windows 上用于安装 Windows-MCP 与其 Python） | Windows | 0.14.0 | https://github.com/astral-sh/uv | MIT OR Apache-2.0（[LICENSE-MIT](https://github.com/astral-sh/uv/blob/main/LICENSE-MIT)、[LICENSE-APACHE](https://github.com/astral-sh/uv/blob/main/LICENSE-APACHE)） | Copyright (c) 2025-2026 Astral Software Inc.; Copyright (c) 2026 OpenAI |
+| Cua Driver（trycua/cua 的 `CuaDriver.app` 核心包，不含 AGPL 的 cua-perception、cua-som） | macOS | 0.89.0（标签 `cua-driver-rs-v0.89.0`） | https://github.com/trycua/cua | MIT（[LICENSE.md](https://github.com/trycua/cua/blob/main/LICENSE.md)；包内另附上游的 `THIRD_PARTY_NOTICES.md`） | Copyright (c) 2025 Cua AI, Inc. |
 
-说明：本版本（0.1.x）只接入 Linux 的 agent-desktop；Windows-MCP、uv、Cua Driver 在后续版本接入。
+说明：
+
+- Windows 上 uv 还会按 Windows-MCP 的依赖声明从 PyPI 下载其 Python 依赖（如 fastmcp、comtypes、pywin32、pillow 等，只取 `drivers.toml` 中 `exclude_newer`
+  之前发布的版本），并从 [astral-sh/python-build-standalone](https://github.com/astral-sh/python-build-standalone) 下载 CPython 3.14
+  （Python Software Foundation License）。这些都由 uv 装在插件数据目录的 `drivers/` 下，按各自许可使用，不随本程序分发。
+- macOS 的 Cua Driver 核心包是上游发布的已签名应用包，原样下载使用，不作修改。
 
 ## 编译进本程序的 Rust 依赖 / Rust crates compiled into the binary
 

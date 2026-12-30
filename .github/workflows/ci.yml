@@ -49,18 +49,19 @@ jobs:
           cargo run --quiet --locked --example release -- check loki-plugin.json
           cat loki-plugin.json
       - name: 编译 release（供实机自测下载）
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform != 'macos-arm64'
         run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform != 'macos-arm64'
         with:
-          name: loki-cua-linux-x64-${{ github.sha }}
-          path: target/release/loki-cua
+          name: loki-cua-${{ matrix.platform }}-${{ github.sha }}
+          path: target/release/loki-cua${{ matrix.platform == 'windows-x64' && '.exe' || '' }}
           retention-days: 7
-      - name: 冒烟：serve 能起，未接驱动的系统 /healthz 为 driver_state=error
+      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 安装途中停止不残留进程
         if: matrix.platform != 'linux-x64'
         shell: bash
         run: |
+          case "${{ matrix.platform }}" in windows-x64) EXP=windows-mcp ;; macos-arm64) EXP=cua-driver ;; esac
           cargo build --locked
           D="$RUNNER_TEMP/smoke"; mkdir -p "$D"
           printf 'listen_addr = "127.0.0.1"\nport = 18799\n' > "$D/config.toml"
@@ -69,8 +70,46 @@ jobs:
           PID=$!
           for i in $(seq 1 30); do H=$(curl -s http://127.0.0.1:18799/healthz) && break; sleep 1; done
           echo "$H"
-          echo "$H" | grep -q '"driver_state":"error"'
+          echo "$H" | grep -q "\"driver\":\"$EXP\""
+          echo "$H" | grep -Eq '"driver_state":"(downloading|ready|error)"'
           test -f "$D/runtime.json"
+          st() { curl -s -H 'x-loki-cua: 1' http://127.0.0.1:18799/api/settings/state; }
+          # 「本版本尚未接入」类的回归不能算过
+          fail() { echo "::error::$*"; exit 1; }
+          S=$(st); echo "$S" | grep -q '"driver":{'
+          if echo "$S" | grep -q '"reason_code":"not_supported"'; then fail "驱动未接入（not_supported）"; fi
+          DPID=""
+          if [ "$EXP" = cua-driver ]; then
+            # 包只有 11 MB：等下载、核对、解压完（状态离开 downloading，或 ready / error）
+            for i in $(seq 1 180); do S=$(st); echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
+            echo "$S"
+            if echo "$S" | grep -Eq '"reason_code":"(not_supported|download_failed)"'; then fail "macOS 驱动没下载好"; fi
+            CD="$D/drivers/cua-driver/0.89.0/cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app/Contents/MacOS/cua-driver"
+            test -x "$CD"
+            CUA_DRIVER_RS_TELEMETRY_ENABLED=false "$CD" --version | tee "$D/version.txt"
+            grep -q '0\.89\.0' "$D/version.txt"
+            DPID=$(cat "$D/drivers/run/cua-driver.pid" 2>/dev/null || true)
+            echo "daemon pid: ${DPID:-无}"
+          else
+            # Windows：等进入 uv 安装（uv 已下载核对、正在装 Python / windows-mcp）再停止，验证停止时 uv 及其子进程一起结束
+            for i in $(seq 1 180); do S=$(st); echo "$S" | grep -q '正在用 uv' && break; echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
+            echo "$S" | grep -o '"detail":"[^"]*"' | head -1
+          fi
           curl -s -X POST http://127.0.0.1:18799/shutdown
           wait $PID; echo "exit=$?"
           test ! -f "$D/runtime.json"
+          echo "--- out.txt"; cat "$D/out.txt"
+          for f in "$D/loki-cua.log" "$D/drivers/run/cua-driver-daemon.log"; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
+          if [ "$EXP" = cua-driver ]; then
+            # M1：不能去拉 /Applications/CuaDriver.app（上游不带 --socket 时的行为）
+            if cat "$D/out.txt" "$D"/loki-cua.log* "$D/drivers/run/"*.log 2>/dev/null | grep -F -e 'launching `/Applications/' -e 'auto-launching the installed'; then fail "拉起了 /Applications 下的 CuaDriver.app"; fi
+            # 停止后插件私有的 daemon 不残留
+            if [ -n "$DPID" ]; then sleep 1; if kill -0 "$DPID" 2>/dev/null; then fail "daemon $DPID 停止后仍在运行"; fi; fi
+            test ! -f "$D/drivers/run/cua-driver.pid"
+          else
+            # 停止后数据目录下的程序（uv、Python、windows-mcp）都没有在运行
+            W=$(cygpath -w "$D")
+            LEFT=$(powershell -NoProfile -Command "Get-Process | Where-Object { \$_.Path -and \$_.Path.StartsWith('$W', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { \"\$(\$_.Id) \$(\$_.Path)\" }")
+            echo "残留：${LEFT:-无}"
+            test -z "$LEFT"
+          fi

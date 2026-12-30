@@ -1161,11 +1161,51 @@ async fn proxy_and_listen_settings() {
         .status,
         422
     );
+    // PyPI 镜像（S2）：要 https://；保存后回显并写进配置；不填 = 官方 PyPI
+    for bad in [
+        "pypi.tuna.tsinghua.edu.cn/simple",
+        "http://192.0.2.5/simple",
+        "https://a b/simple",
+    ] {
+        let r = s
+            .api(
+                "PUT",
+                "/proxy",
+                Some(json!({"mode": "none", "pypi_mirror": bad})),
+            )
+            .await;
+        assert_eq!(r.status, 422, "{bad}");
+        assert!(r.body.contains("invalid_pypi_mirror"), "{}", r.body);
+    }
+    let r = s
+        .api(
+            "PUT",
+            "/proxy",
+            Some(json!({"mode": "none", "pypi_mirror": " https://pypi.tuna.tsinghua.edu.cn/simple "})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        s.api("GET", "/state", None).await.json()["proxy"]["pypi_mirror"],
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
+    );
+    assert_eq!(
+        Config::load(&s.st.paths.config())
+            .unwrap()
+            .unwrap()
+            .proxy
+            .pypi_mirror,
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
+    );
     assert_eq!(
         s.api("PUT", "/proxy", Some(json!({"mode": "none"})))
             .await
             .status,
         200
+    );
+    assert_eq!(
+        s.api("GET", "/state", None).await.json()["proxy"]["pypi_mirror"],
+        ""
     );
     assert_eq!(
         s.api("GET", "/state", None).await.json()["proxy"]["detected"]["source"],
@@ -1423,6 +1463,7 @@ async fn tampered_download_is_rejected() {
         archive: "tar.gz".into(),
         bin: "agent-desktop".into(),
         args: vec!["mcp".into()],
+        ..Default::default()
     };
     let s = start(Opts {
         spec: Some(spec),
@@ -1465,6 +1506,7 @@ async fn oversized_download_is_aborted() {
         archive: "tar.gz".into(),
         bin: "agent-desktop".into(),
         args: vec!["mcp".into()],
+        ..Default::default()
     };
     let s = start(Opts {
         spec: Some(spec),
@@ -1544,5 +1586,86 @@ async fn mcp_origin_and_session_binding() {
     )
     .await;
     assert_eq!(r.status, 200);
+    s.stop().await;
+}
+
+/// #1883：设置页 macOS 授权一节。只有 macOS 显示；授权状态问驱动的只读工具 `check_permissions`，
+/// 不走 /mcp、不记审计；读不到时给「未知」和原因；打开系统设置只认两个面板。
+#[tokio::test(flavor = "multi_thread")]
+async fn macos_permission_section() {
+    let mac = cfg!(target_os = "macos");
+    let s = start(Opts::default()).await;
+    let csrf = || {
+        vec![
+            ("x-loki-cua", "1".to_string()),
+            ("content-type", "application/json".to_string()),
+        ]
+    };
+    let st = http("GET", s.url("/api/settings/state"), vec![], None)
+        .await
+        .json();
+    assert_eq!(st["permissions_supported"], mac);
+    let r = http("GET", s.url("/api/settings/permissions"), vec![], None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["supported"], mac);
+    // 假驱动没有 check_permissions：状态未知，原因带上驱动的报错
+    let p = loki_cua::settings::permissions::read(&s.st.driver).await;
+    assert_eq!((p.accessibility, p.screen_recording), (None, None));
+    assert!(
+        p.detail.contains("unknown tool check_permissions"),
+        "{}",
+        p.detail
+    );
+    if mac {
+        assert_eq!(r.json()["accessibility"], Value::Null);
+    }
+    // 不记审计（不是远程 /mcp 调用）
+    assert!(!s.audit().iter().any(|a| a["tool"] == "check_permissions"));
+    // 打开系统设置：不带自定义头 403、面板不认识 422、非 macOS 409
+    let r = http(
+        "POST",
+        s.url("/api/settings/permissions/open"),
+        vec![("content-type", "application/json".into())],
+        Some(json!({"pane": "accessibility"}).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = http(
+        "POST",
+        s.url("/api/settings/permissions/open"),
+        csrf(),
+        Some(json!({"pane": "camera"}).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 422);
+    assert_eq!(r.json()["error"], "invalid_pane");
+    if !mac {
+        let r = http(
+            "POST",
+            s.url("/api/settings/permissions/open"),
+            csrf(),
+            Some(json!({"pane": "screen_recording"}).to_string()),
+        )
+        .await;
+        assert_eq!(r.status, 409);
+        assert_eq!(r.json()["error"], "not_supported");
+    }
+    // 设置页里有这一节
+    let page = http("GET", s.url("/settings"), vec![], None).await;
+    assert!(page.body.contains("macOS 授权") && page.body.contains("屏幕录制"));
+    s.stop().await;
+
+    // 没有桌面会话：驱动没起，读授权给出原因、不卡住
+    let s = start(Opts {
+        has_desktop: false,
+        ..Default::default()
+    })
+    .await;
+    s.wait_driver("error").await;
+    let t = std::time::Instant::now();
+    let p = loki_cua::settings::permissions::read(&s.st.driver).await;
+    assert!(t.elapsed() < Duration::from_secs(3));
+    assert_eq!(p.accessibility, None);
+    assert!(p.detail.contains("驱动未就绪"), "{}", p.detail);
     s.stop().await;
 }

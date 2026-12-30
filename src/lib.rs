@@ -7,6 +7,7 @@ pub mod config;
 pub mod desktop;
 pub mod download;
 pub mod driver;
+pub mod drivers;
 pub mod logger;
 pub mod manifest;
 pub mod mcp;

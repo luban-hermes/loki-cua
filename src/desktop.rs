@@ -18,8 +18,8 @@ fn platform() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     let mut sid: u32 = 0;
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
-    // 取不到会话号时按有桌面处理，交给驱动自己报错
-    ok == 0 || sid != 0
+    // 会话 id 为 0（服务、SYSTEM 计划任务）时没有桌面；取不到会话号时按有桌面处理，交给驱动自己报错
+    crate::drivers::windows::session_has_desktop((ok != 0).then_some(sid))
 }
 
 #[cfg(target_os = "macos")]
