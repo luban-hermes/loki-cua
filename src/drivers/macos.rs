@@ -356,6 +356,10 @@ impl Daemon {
             }
             log("私有 socket 上的 daemon 不是插件这份，先停掉");
             self.stop_locked()?;
+            // 停别人的 daemon 可能要十几秒，期间插件开始停止的，不再拉起新的（#2035 S1）
+            if self.closed() {
+                return Err(SHUTTING_DOWN.into());
+            }
         }
         // 没有 daemon 在监听：清掉上次留下的 socket、pid 文件
         let _ = std::fs::remove_file(&self.paths.socket);
@@ -797,8 +801,10 @@ import socket, os, sys, time, signal
 open(sys.argv[3], "w").write(str(os.getpid()))
 if os.environ.get("IGNORE_TERM"): signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(float(os.environ.get("SERVE_DELAY") or 0))
-s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+# <sock>.daemonpid 在 bind 之前写：socket 一能连上，假 stop 就知道该停谁（上游是 daemon 自己处理 stop 请求）
 open(sys.argv[1] + ".daemonpid", "w").write(str(os.getpid()))
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+# pid 文件在开始监听之后写（与上游一致）
 open(sys.argv[2], "w").write(str(os.getpid()))
 while True:
     c, _ = s.accept(); c.close()
@@ -806,6 +812,8 @@ while True:
     exit 0 ;;
   stop)
     echo "stop $sock $exp" >> "$calls"
+    # 有 hold_stop 文件时等 release_stop 出现再往下走（测试用来卡在「停掉别人的 daemon」这一步）
+    while [ -f "$dir/hold_stop" ] && [ ! -f "$dir/release_stop" ]; do sleep 0.02; done
     # 有 fail_stop 文件时 stop 子命令失败（只能按 pid 结束）
     [ -f "$dir/fail_stop" ] && exit 1
     # 上游 --expected-pid：socket 上的 daemon 不是这个 pid 就不停
@@ -818,10 +826,25 @@ esac
 exit 2
 "#;
 
+        /// 由子进程写出可执行脚本（#2016）：测试进程自己不打开它的写句柄。
+        /// 在测试进程里 `fs::write` 再执行时，别的用例线程恰好 fork 出的子进程会继承这个写句柄
+        /// （O_CLOEXEC 要到子进程 exec 时才关），执行就会得到 ETXTBSY（Text file busy）。
+        /// 子进程写完退出后，没有任何进程再持有写句柄。
+        fn write_script(path: &Path, body: &str) {
+            use std::io::Write;
+            let mut c = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+            assert!(c.wait().unwrap().success(), "写不出 {}", path.display());
+        }
+
         fn setup(dir: &Path) -> Daemon {
             let bin = dir.join("cua-driver");
-            std::fs::write(&bin, FAKE).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_script(&bin, FAKE);
             let paths = DaemonPaths::new(&dir.join("drivers"), "cua-driver");
             let args = fill_placeholders(
                 &["serve", "--socket", "{socket}", "--pid-file", "{pid_file}"]
@@ -974,6 +997,56 @@ exit 2
                 1
             );
             assert!(pid_files(&d).is_empty());
+        }
+
+        /// #2035 S1：`ensure` 正在停 socket 上不是插件这份的 daemon 时插件开始停止：
+        /// 停完直接返回 [`SHUTTING_DOWN`]，不再拉起新的 daemon（没有第二次 serve）。
+        #[test]
+        fn shutdown_while_stopping_foreign_daemon_no_serve() {
+            let dir = tempfile::tempdir().unwrap();
+            let d = setup(dir.path());
+            d.ensure(&|_| {}).unwrap();
+            let pid = d.owned_pid().unwrap();
+            // 让假 stop 卡住，直到测试放行
+            std::fs::write(dir.path().join("hold_stop"), "").unwrap();
+            let d = Arc::new(d);
+            let d2 = d.clone();
+            // 新线程里没设 FAKE_EXE：socket 上的 daemon 看起来不是插件这份，ensure 会先停掉它
+            let t = std::thread::spawn(move || d2.ensure(&|_| {}));
+            let t0 = Instant::now();
+            while calls(dir.path()).len() < 2 {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "ensure 没有去停别人的 daemon"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(calls(dir.path()), ["serve", "stop"]);
+            // 停止落在「停掉别人的 daemon」这一步：先置停止标记，再放行假 stop
+            let d3 = d.clone();
+            let s = std::thread::spawn(move || d3.shutdown());
+            let t0 = Instant::now();
+            while !d.closed() {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "shutdown 没有置停止标记"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::write(dir.path().join("release_stop"), "").unwrap();
+            assert_eq!(t.join().unwrap().unwrap_err(), SHUTTING_DOWN);
+            s.join().unwrap().unwrap();
+            // 别人的 daemon 停掉之后没有再 serve，也没有多余的 stop
+            assert_eq!(calls(dir.path()), ["serve", "stop"]);
+            assert!(!d.listening());
+            assert!(pid_files(&d).is_empty(), "{:?}", pid_files(&d));
+            let t0 = Instant::now();
+            while alive(pid) && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive(pid), "daemon {pid} 停止后仍在运行");
+            assert_eq!(d.ensure(&|_| {}).unwrap_err(), SHUTTING_DOWN);
+            assert_eq!(calls(dir.path()), ["serve", "stop"]);
         }
 
         /// 插件停止发生在 `ensure` 拿到锁之前：不拉起 daemon。驱动重启用的 `stop` 不影响之后的 `ensure`。

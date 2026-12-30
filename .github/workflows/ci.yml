@@ -78,7 +78,7 @@ jobs:
           name: loki-cua-${{ matrix.platform }}-${{ github.sha }}
           path: target/release/loki-cua${{ matrix.platform == 'windows-x64' && '.exe' || '' }}
           retention-days: 7
-      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、到 ready、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 确认进入 uv 安装后停止不残留进程、再启动从零按锁定清单装完
+      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、到 ready、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 确认进入 uv 安装后停止不残留进程、再启动（带不存在的 PYTHONHOME / PYTHONPATH）从零按锁定清单装完到 ready
         if: matrix.platform != 'linux-x64'
         shell: bash
         run: |
@@ -144,15 +144,20 @@ jobs:
             R="$D/drivers/windows-mcp/0.9.1"
             if [ -e "$R/.installed" ]; then fail "安装途中停止后留下了安装标记"; fi
             # #2011：再启动，从零按内置锁定清单装完（uv pip install --require-hashes）
-            LOKI_CUA_DATA_DIR="$D" "$BIN" serve > "$D/out2.txt" 2>&1 &
+            # #2035 S2：插件带着指向不存在路径的 PYTHONHOME / PYTHONPATH 启动；驱动进程若继承了它们，
+            # uv 装的 Python 起不来、到不了 ready（R2-S5：启动 Windows-MCP 时删掉这两个变量）
+            PYTHONHOME='C:\nonexistent\py' PYTHONPATH='C:\nonexistent\lib' LOKI_CUA_DATA_DIR="$D" "$BIN" serve > "$D/out2.txt" 2>&1 &
             PID=$!
             for i in $(seq 1 30); do curl -s http://127.0.0.1:18799/healthz > /dev/null && break; sleep 1; done
             for i in $(seq 1 900); do S=$(st); echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
             drv "$S"
+            # 装完必须真的起来：驱动起不来（error / driver_unavailable）不能算过
+            echo "$S" | jq -e '.driver.state == "ready"' > /dev/null || READY_FAIL=1
             curl -s -X POST http://127.0.0.1:18799/shutdown
             wait $PID; echo "exit=$?"
             echo "--- out2.txt"; cat "$D/out2.txt"
             if echo "$S" | grep -q '"reason_code":"download_failed"'; then fail "按锁定清单安装失败"; fi
+            [ -z "$READY_FAIL" ] || fail "装完后 Windows 驱动没有到 ready（带着不存在的 PYTHONHOME / PYTHONPATH 启动）"
             test -f "$R/.installed"
             grep -q 'lock sha256:' "$R/.installed"
             test -f "$R/venv/Scripts/windows-mcp.exe"
