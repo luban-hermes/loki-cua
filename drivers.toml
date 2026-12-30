@@ -1,4 +1,5 @@
 # 各系统的 CUA 驱动（R14-19）。版本和 SHA-256 写死在这里，编译进插件，随插件版本升级。
+# size 是下载包的字节数：下载时超过它立刻中止并删掉 .part（不写的按 512 MB 上限）。
 # 插件首次 serve 时下载到 <数据目录>/drivers/<driver>/<version>/，核对 SHA-256 后以 stdio MCP 子进程运行。
 # 没有 url 的系统表示本版本尚未接入驱动（/healthz 的 driver_state 为 error）。
 
@@ -9,6 +10,7 @@ version = "v1.4.1"
 license = "Apache-2.0"
 url = "https://github.com/vercel-labs/agent-desktop/releases/download/v1.4.1/agent-desktop-v1.4.1-x86_64-unknown-linux-gnu.tar.gz"
 sha256 = "c23fe4e4bcc59dc3775482a623c73c7984c62b2f8dd0ffdec0a92e6bebff6605"
+size = 4732321
 archive = "tar.gz"
 bin = "agent-desktop"
 args = ["mcp"]

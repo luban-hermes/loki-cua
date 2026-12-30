@@ -47,6 +47,9 @@ pub struct DriverSpec {
     pub url: String,
     #[serde(default)]
     pub sha256: String,
+    /// 下载包的大小（字节）。下载时超过它立刻中止；不写时按 [`crate::download::DEFAULT_MAX_DOWNLOAD_BYTES`]（#1990）。
+    #[serde(default)]
+    pub size: Option<u64>,
     #[serde(default)]
     pub archive: String,
     #[serde(default)]
@@ -59,6 +62,12 @@ impl DriverSpec {
     /// 本版本是否已接入（有下载地址）。
     pub fn downloadable(&self) -> bool {
         !self.url.is_empty()
+    }
+
+    /// 下载最多允许的字节数：写了 `size` 用它，否则 512 MB。
+    pub fn max_download_bytes(&self) -> u64 {
+        self.size
+            .unwrap_or(crate::download::DEFAULT_MAX_DOWNLOAD_BYTES)
     }
 }
 
@@ -74,6 +83,9 @@ pub fn parse_drivers(text: &str) -> Result<HashMap<String, DriverSpec>, String> 
             }
             if !s.url.starts_with("https://github.com/") {
                 return Err(format!("{k}: 只从 GitHub Release 下载"));
+            }
+            if s.size == Some(0) {
+                return Err(format!("{k}: size 要大于 0"));
             }
         }
     }
@@ -435,6 +447,7 @@ impl DriverManager {
             &agent,
             &url,
             &spec.sha256,
+            spec.max_download_bytes(),
             &archive,
             move |got, total| {
                 me.inner.lock().unwrap().progress = Some((got, total));
@@ -758,6 +771,13 @@ mod tests {
         assert!(linux.downloadable());
         assert!(linux.url.contains(&linux.version));
         assert_eq!(linux.license, "Apache-2.0");
+        // #1990：已接入的驱动都写了 size
+        assert_eq!(linux.size, Some(4_732_321));
+        assert_eq!(linux.max_download_bytes(), 4_732_321);
+        assert_eq!(
+            m["windows-x64"].max_download_bytes(),
+            crate::download::DEFAULT_MAX_DOWNLOAD_BYTES
+        );
         assert!(!m["windows-x64"].downloadable());
         assert_eq!(m["windows-x64"].driver, "windows-mcp");
         assert!(!m["macos-arm64"].downloadable());
@@ -769,6 +789,8 @@ mod tests {
         assert!(parse_drivers(bad).is_err());
         let bad = format!("[linux-x64]\ndriver='x'\nversion='v1'\nurl='https://example.com/a'\nsha256='{}'\narchive='tar.gz'\nbin='x'\n", "a".repeat(64));
         assert!(parse_drivers(&bad).is_err());
+        let zero = format!("[linux-x64]\ndriver='x'\nversion='v1'\nurl='https://github.com/a/b'\nsha256='{}'\nsize=0\narchive='tar.gz'\nbin='x'\n", "a".repeat(64));
+        assert!(parse_drivers(&zero).is_err());
     }
 
     #[test]
