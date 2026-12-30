@@ -53,7 +53,9 @@ pub fn download_verified(
         .get(url)
         .call()
         .map_err(|e| format!("下载失败：{url}：{e}"))?;
-    let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
+    let total = resp
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_reader();
     let mut f = std::fs::File::create(&part).map_err(|e| format!("写文件失败：{e}"))?;
     let mut hasher = Sha256::new();
@@ -80,7 +82,9 @@ pub fn download_verified(
     let actual = hex::encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expect_sha256) {
         let _ = std::fs::remove_file(&part);
-        return Err(format!("SHA-256 不一致：期望 {expect_sha256}，实际 {actual}"));
+        return Err(format!(
+            "SHA-256 不一致：期望 {expect_sha256}，实际 {actual}"
+        ));
     }
     std::fs::rename(&part, dest).map_err(|e| format!("改名失败：{e}"))
 }
@@ -118,8 +122,14 @@ mod tests {
     fn mirror_only_for_github() {
         let u = "https://github.com/vercel-labs/agent-desktop/releases/download/v1/a.tar.gz";
         assert_eq!(apply_mirror(u, ""), u);
-        assert_eq!(apply_mirror(u, "https://ghfast.top/"), format!("https://ghfast.top/{u}"));
-        assert_eq!(apply_mirror(u, "https://ghfast.top"), format!("https://ghfast.top/{u}"));
+        assert_eq!(
+            apply_mirror(u, "https://ghfast.top/"),
+            format!("https://ghfast.top/{u}")
+        );
+        assert_eq!(
+            apply_mirror(u, "https://ghfast.top"),
+            format!("https://ghfast.top/{u}")
+        );
         let other = "https://objects.githubusercontent.com/x";
         assert_eq!(apply_mirror(other, "https://ghfast.top/"), other);
         assert!(validate_mirror("https://ghfast.top/").is_ok());
@@ -149,7 +159,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let m = std::fs::metadata(out.join("agent-desktop")).unwrap().permissions().mode();
+            let m = std::fs::metadata(out.join("agent-desktop"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(m & 0o111, 0o111);
         }
         assert_eq!(sha256_file(&tgz).unwrap().len(), 64);

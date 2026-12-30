@@ -187,7 +187,12 @@ impl Conn {
         w.flush().await
     }
 
-    async fn request(&self, method: &str, params: Option<Value>, timeout: Duration) -> Result<Value, DriverError> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, DriverError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -237,7 +242,12 @@ pub struct DriverManager {
 const TAIL_LINES: usize = 20;
 
 impl DriverManager {
-    pub fn new(spec: Option<DriverSpec>, drivers_dir: impl Into<PathBuf>, opts: DriverOptions, proxy: ProxyConfig) -> Arc<Self> {
+    pub fn new(
+        spec: Option<DriverSpec>,
+        drivers_dir: impl Into<PathBuf>,
+        opts: DriverOptions,
+        proxy: ProxyConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             spec,
             dir: drivers_dir.into(),
@@ -259,13 +269,22 @@ impl DriverManager {
 
     pub fn name(&self) -> String {
         if let Some((bin, _)) = &self.opts.override_cmd {
-            return bin.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            return bin
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
         }
-        self.spec.as_ref().map(|s| s.driver.clone()).unwrap_or_else(|| "none".into())
+        self.spec
+            .as_ref()
+            .map(|s| s.driver.clone())
+            .unwrap_or_else(|| "none".into())
     }
 
     pub fn version(&self) -> String {
-        self.spec.as_ref().map(|s| s.version.clone()).unwrap_or_default()
+        self.spec
+            .as_ref()
+            .map(|s| s.version.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_proxy(&self, p: ProxyConfig) {
@@ -346,7 +365,9 @@ impl DriverManager {
 
     async fn run(self: Arc<Self>) {
         if !self.opts.has_desktop {
-            crate::log_warn!("没有桌面会话（DISPLAY / WAYLAND_DISPLAY 都为空或 Windows session 0），不启动驱动");
+            crate::log_warn!(
+                "没有桌面会话（DISPLAY / WAYLAND_DISPLAY 都为空或 Windows session 0），不启动驱动"
+            );
             self.set_phase(Phase::NoDesktop);
             return;
         }
@@ -362,7 +383,13 @@ impl DriverManager {
             let me = self.clone();
             let res = tokio::task::spawn_blocking(move || me.ensure_installed(&spec)).await;
             match res {
-                Ok(Ok(bin)) => (bin, self.spec.as_ref().map(|s| s.args.clone()).unwrap_or_default()),
+                Ok(Ok(bin)) => (
+                    bin,
+                    self.spec
+                        .as_ref()
+                        .map(|s| s.args.clone())
+                        .unwrap_or_default(),
+                ),
                 Ok(Err(e)) => {
                     crate::log_error!("驱动下载失败：{e}");
                     self.set_phase(Phase::DownloadFailed(e));
@@ -382,7 +409,11 @@ impl DriverManager {
         let final_dir = self.dir.join(&spec.driver).join(&spec.version);
         let marker = final_dir.join(".sha256");
         let bin = final_dir.join(exe_name(&spec.bin));
-        if bin.exists() && std::fs::read_to_string(&marker).map(|s| s.trim().eq_ignore_ascii_case(&spec.sha256)).unwrap_or(false) {
+        if bin.exists()
+            && std::fs::read_to_string(&marker)
+                .map(|s| s.trim().eq_ignore_ascii_case(&spec.sha256))
+                .unwrap_or(false)
+        {
             return Ok(bin);
         }
         let proxy_cfg = self.proxy.lock().unwrap().clone();
@@ -400,9 +431,15 @@ impl DriverManager {
         std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
         let archive = dl_dir.join(format!("{}-{}.tar.gz", spec.driver, spec.version));
         let me = self.clone();
-        crate::download::download_verified(&agent, &url, &spec.sha256, &archive, move |got, total| {
-            me.inner.lock().unwrap().progress = Some((got, total));
-        })?;
+        crate::download::download_verified(
+            &agent,
+            &url,
+            &spec.sha256,
+            &archive,
+            move |got, total| {
+                me.inner.lock().unwrap().progress = Some((got, total));
+            },
+        )?;
         let tmp_dir = final_dir.with_extension("tmp");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         crate::download::extract_tar_gz(&archive, &tmp_dir)?;
@@ -430,7 +467,11 @@ impl DriverManager {
             let reason = match self.spawn(&bin, &args).await {
                 Ok((mut child, kill_rx)) => {
                     self.set_phase(Phase::Ready);
-                    crate::log_info!("驱动已启动：{}（pid {}）", bin.display(), child.id().unwrap_or(0));
+                    crate::log_info!(
+                        "驱动已启动：{}（pid {}）",
+                        bin.display(),
+                        child.id().unwrap_or(0)
+                    );
                     let killed;
                     let status = tokio::select! {
                         s = child.wait() => { killed = false; s }
@@ -452,7 +493,9 @@ impl DriverManager {
                         self.set_phase(Phase::Stopped);
                         return;
                     }
-                    let st = status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+                    let st = status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|e| e.to_string());
                     if killed {
                         format!("驱动执行超时被结束（{st}）")
                     } else {
@@ -463,10 +506,21 @@ impl DriverManager {
             };
             crate::log_warn!("{reason}");
             if starts >= 2 {
-                let tail = self.tail.lock().unwrap().iter().rev().take(3).cloned().collect::<Vec<_>>();
+                let tail = self
+                    .tail
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>();
                 let mut msg = format!("驱动重启一次后仍退出：{reason}");
                 if !tail.is_empty() {
-                    msg.push_str(&format!("；最后输出：{}", tail.into_iter().rev().collect::<Vec<_>>().join(" | ")));
+                    msg.push_str(&format!(
+                        "；最后输出：{}",
+                        tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                    ));
                 }
                 crate::log_error!("{msg}");
                 self.set_phase(Phase::Unavailable(msg));
@@ -477,7 +531,11 @@ impl DriverManager {
         }
     }
 
-    async fn spawn(self: &Arc<Self>, bin: &Path, args: &[String]) -> Result<(Child, oneshot::Receiver<()>), String> {
+    async fn spawn(
+        self: &Arc<Self>,
+        bin: &Path,
+        args: &[String],
+    ) -> Result<(Child, oneshot::Receiver<()>), String> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
@@ -501,7 +559,9 @@ impl DriverManager {
         {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn().map_err(|e| format!("驱动启动失败：{}：{e}", bin.display()))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("驱动启动失败：{}：{e}", bin.display()))?;
         let stdin = child.stdin.take().ok_or("驱动 stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("驱动 stdout 不可用")?;
         let stderr = child.stderr.take().ok_or("驱动 stderr 不可用")?;
@@ -515,9 +575,15 @@ impl DriverManager {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 let is_response = v.get("result").is_some() || v.get("error").is_some();
-                match (v.get("id").and_then(Value::as_u64), is_response, v.get("method")) {
+                match (
+                    v.get("id").and_then(Value::as_u64),
+                    is_response,
+                    v.get("method"),
+                ) {
                     (Some(id), true, _) => {
                         if let Some(tx) = c2.pending.lock().unwrap().remove(&id) {
                             let _ = tx.send(v);
@@ -561,7 +627,10 @@ impl DriverManager {
             Ok(v) if v.get("result").is_some() => v,
             Ok(v) => {
                 let _ = child.start_kill();
-                return Err(format!("驱动握手失败：{}", v.get("error").cloned().unwrap_or_default()));
+                return Err(format!(
+                    "驱动握手失败：{}",
+                    v.get("error").cloned().unwrap_or_default()
+                ));
             }
             Err(e) => {
                 let _ = child.start_kill();
@@ -569,7 +638,9 @@ impl DriverManager {
                 return Err(format!("驱动握手失败：{}", e.message()));
             }
         };
-        let _ = conn.send_line(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+        let _ = conn
+            .send_line(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
         let (kill_tx, kill_rx) = oneshot::channel();
         {
             let mut g = self.inner.lock().unwrap();
@@ -585,17 +656,31 @@ impl DriverManager {
         match (&g.phase, &g.conn) {
             (Phase::Ready, Some(c)) => Ok(c.clone()),
             (Phase::NoDesktop, _) => Err(DriverError::NoDesktopSession),
-            (Phase::Idle | Phase::Downloading, _) => Err(DriverError::Unavailable("驱动正在下载".into())),
-            (Phase::Starting | Phase::Ready, _) => Err(DriverError::Unavailable("驱动正在启动".into())),
-            (Phase::NotSupported, _) => Err(DriverError::Unavailable(format!("本版本尚未接入 {} 的驱动", current_platform()))),
-            (Phase::DownloadFailed(m) | Phase::Unavailable(m), _) => Err(DriverError::Unavailable(m.clone())),
+            (Phase::Idle | Phase::Downloading, _) => {
+                Err(DriverError::Unavailable("驱动正在下载".into()))
+            }
+            (Phase::Starting | Phase::Ready, _) => {
+                Err(DriverError::Unavailable("驱动正在启动".into()))
+            }
+            (Phase::NotSupported, _) => Err(DriverError::Unavailable(format!(
+                "本版本尚未接入 {} 的驱动",
+                current_platform()
+            ))),
+            (Phase::DownloadFailed(m) | Phase::Unavailable(m), _) => {
+                Err(DriverError::Unavailable(m.clone()))
+            }
             (Phase::Stopped, _) => Err(DriverError::Unavailable("驱动已停止".into())),
         }
     }
 
     /// 把一个 MCP 请求转给驱动，返回驱动的 JSON-RPC 应答（id 为驱动侧 id，由调用方换回）。
     /// `exclusive` 为 true 时按到达顺序排队、一次只执行一个（桌面只有一套鼠标键盘）。
-    pub async fn call(&self, method: &str, params: Option<Value>, exclusive: bool) -> Result<Value, DriverError> {
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        exclusive: bool,
+    ) -> Result<Value, DriverError> {
         // 没有桌面会话时不排队，直接返回
         if self.phase() == Phase::NoDesktop {
             return Err(DriverError::NoDesktopSession);
@@ -611,7 +696,10 @@ impl DriverManager {
         let conn = self.ready_conn()?;
         let r = conn.request(method, params, self.opts.call_timeout).await;
         if r == Err(DriverError::Timeout) {
-            crate::log_error!("驱动执行 {method} 超过 {} 秒，结束驱动进程", self.opts.call_timeout.as_secs());
+            crate::log_error!(
+                "驱动执行 {method} 超过 {} 秒，结束驱动进程",
+                self.opts.call_timeout.as_secs()
+            );
             self.kill_current();
         }
         r
@@ -686,7 +774,10 @@ mod tests {
     #[test]
     fn error_codes() {
         assert_eq!(DriverError::NoDesktopSession.code(), "no_desktop_session");
-        assert_eq!(DriverError::Unavailable("x".into()).code(), "driver_unavailable");
+        assert_eq!(
+            DriverError::Unavailable("x".into()).code(),
+            "driver_unavailable"
+        );
         assert_eq!(DriverError::QueueTimeout.code(), "queue_timeout");
         assert_eq!(DriverError::QueueTimeout.http_status(), 503);
         assert_eq!(DriverError::NoDesktopSession.http_status(), 503);

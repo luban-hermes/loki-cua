@@ -43,7 +43,10 @@ pub fn sanitize_args(v: &Value) -> Value {
                 let is_binary_field = binary_object && (k == "data" || k == "blob");
                 match (is_binary_field, val) {
                     (true, Value::String(s)) => {
-                        out.insert(k.clone(), Value::String(binary_marker(base64_decoded_len(s))));
+                        out.insert(
+                            k.clone(),
+                            Value::String(binary_marker(base64_decoded_len(s))),
+                        );
                     }
                     _ => {
                         out.insert(k.clone(), sanitize_args(val));
@@ -126,7 +129,10 @@ impl Audit {
             line.push(b'\n');
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::create_dir_all(&self.dir)?;
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
             f.write_all(&line)
         })();
         match res {
@@ -148,8 +154,12 @@ impl Audit {
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            let Some(stem) = name.strip_suffix(".jsonl") else { continue };
-            let Ok(d) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else { continue };
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let Ok(d) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else {
+                continue;
+            };
             if d < oldest_kept {
                 if std::fs::remove_file(e.path()).is_ok() {
                     removed.push(name);
@@ -168,7 +178,9 @@ impl Audit {
                     .filter_map(|e| {
                         let name = e.file_name().to_string_lossy().to_string();
                         let stem = name.strip_suffix(".jsonl")?.to_string();
-                        NaiveDate::parse_from_str(&stem, "%Y-%m-%d").ok().map(|d| (d, e.path()))
+                        NaiveDate::parse_from_str(&stem, "%Y-%m-%d")
+                            .ok()
+                            .map(|d| (d, e.path()))
                     })
                     .collect()
             })
@@ -176,7 +188,9 @@ impl Audit {
         files.sort_by(|a, b| b.0.cmp(&a.0));
         let mut out = Vec::new();
         for (_, path) in files {
-            let Ok(f) = std::fs::File::open(&path) else { continue };
+            let Ok(f) = std::fs::File::open(&path) else {
+                continue;
+            };
             let mut lines: Vec<Value> = std::io::BufReader::new(f)
                 .lines()
                 .map_while(Result::ok)
@@ -269,7 +283,10 @@ mod tests {
         let v = json!({"file": "data:image/png;base64,QUJDREVG"});
         assert_eq!(sanitize_args(&v)["file"], json!("<二进制 6 字节>"));
         let v = json!({"resource": {"uri": "x", "blob": "QUJD"}});
-        assert_eq!(sanitize_args(&v)["resource"]["blob"], json!("<二进制 3 字节>"));
+        assert_eq!(
+            sanitize_args(&v)["resource"]["blob"],
+            json!("<二进制 3 字节>")
+        );
     }
 
     #[test]
@@ -301,18 +318,32 @@ mod tests {
         let now = Local::now();
         let yday = (now - chrono::Duration::days(1)).to_rfc3339();
         assert!(a.write(&rec(&yday, "10.0.0.1", "默认", "desktop_click")));
-        assert!(a.write(&rec(&now.to_rfc3339(), "10.0.0.2", "同事", "desktop_screenshot")));
+        assert!(a.write(&rec(
+            &now.to_rfc3339(),
+            "10.0.0.2",
+            "同事",
+            "desktop_screenshot"
+        )));
         assert!(a.write(&rec(&now.to_rfc3339(), "10.0.0.1", "", "")));
         let all = a.recent(&AuditFilter::default(), 500);
         assert_eq!(all.len(), 3);
         // 新的在前
         assert_eq!(all[0]["token"], json!(""));
         assert_eq!(all[2]["tool"], json!("desktop_click"));
-        let f = AuditFilter { ip: "10.0.0.1".into(), ..Default::default() };
+        let f = AuditFilter {
+            ip: "10.0.0.1".into(),
+            ..Default::default()
+        };
         assert_eq!(a.recent(&f, 500).len(), 2);
-        let f = AuditFilter { token: "同事".into(), ..Default::default() };
+        let f = AuditFilter {
+            token: "同事".into(),
+            ..Default::default()
+        };
         assert_eq!(a.recent(&f, 500).len(), 1);
-        let f = AuditFilter { tool: "screenshot".into(), ..Default::default() };
+        let f = AuditFilter {
+            tool: "screenshot".into(),
+            ..Default::default()
+        };
         assert_eq!(a.recent(&f, 500).len(), 1);
         assert_eq!(a.recent(&AuditFilter::default(), 2).len(), 2);
         // 文件名按本机日期
@@ -320,7 +351,16 @@ mod tests {
         let line = std::fs::read_to_string(a.file_for(now.date_naive())).unwrap();
         assert_eq!(line.lines().count(), 2);
         let v: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
-        for k in ["time", "ip", "token", "method", "tool", "args", "result", "duration_ms"] {
+        for k in [
+            "time",
+            "ip",
+            "token",
+            "method",
+            "tool",
+            "args",
+            "result",
+            "duration_ms",
+        ] {
             assert!(v.get(k).is_some(), "缺字段 {k}");
         }
     }
@@ -346,7 +386,10 @@ mod tests {
         }
         std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();
         let removed = a.cleanup(today);
-        assert_eq!(removed, vec!["2026-09-21.jsonl", "2026-11-29.jsonl", "2026-11-30.jsonl"]);
+        assert_eq!(
+            removed,
+            vec!["2026-09-21.jsonl", "2026-11-29.jsonl", "2026-11-30.jsonl"]
+        );
         assert!(a.file_for(today - chrono::Duration::days(29)).exists());
         assert!(dir.path().join("notes.txt").exists());
         a.set_retention(1);

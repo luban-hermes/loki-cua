@@ -10,7 +10,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "用法：loki-cua [serve|version]\n  serve    启动插件服务（默认）\n  version  显示版本\n";
+const USAGE: &str =
+    "用法：loki-cua [serve|version]\n  serve    启动插件服务（默认）\n  version  显示版本\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,7 +39,11 @@ fn serve() -> ExitCode {
         return ExitCode::from(1);
     }
     loki_cua::logger::init(&paths.log());
-    log_info!("loki-cua {} 启动，数据目录 {}", loki_cua::VERSION, paths.root.display());
+    log_info!(
+        "loki-cua {} 启动，数据目录 {}",
+        loki_cua::VERSION,
+        paths.root.display()
+    );
 
     // 配置：损坏时退出码 3，不覆盖
     let mut first_start = false;
@@ -50,7 +55,10 @@ fn serve() -> ExitCode {
             Config::default()
         }
         Err(e) => {
-            log_error!("config_corrupt：配置文件损坏（{}）：{e}。不会自动覆盖，请修正或删除后重启", paths.config().display());
+            log_error!(
+                "config_corrupt：配置文件损坏（{}）：{e}。不会自动覆盖，请修正或删除后重启",
+                paths.config().display()
+            );
             return ExitCode::from(3);
         }
     };
@@ -65,7 +73,11 @@ fn serve() -> ExitCode {
         }
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             log_error!("启动运行时失败：{e}");

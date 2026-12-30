@@ -32,7 +32,11 @@ fn host_is_local(host: &str) -> bool {
         h.rsplit_once(':').map(|(n, _)| n).unwrap_or(h)
     };
     let name = name.to_ascii_lowercase();
-    name == "localhost" || name.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    name == "localhost"
+        || name
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 fn origin_is_local(origin: &str) -> bool {
@@ -68,13 +72,18 @@ fn forbidden(code: &str) -> Response {
     (StatusCode::FORBIDDEN, Json(json!({"error": code}))).into_response()
 }
 
-async fn guard_api(ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+async fn guard_api(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD);
     if let Err(c) = check_local(peer.ip(), req.headers(), mutating) {
         return forbidden(c);
     }
     let mut resp = next.run(req).await;
-    resp.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+    resp.headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
     resp
 }
 
@@ -96,7 +105,11 @@ pub async fn page(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap
 }
 
 /// `POST /shutdown`：断开所有连接 → 停驱动 → 退出码 0。Loki 客户端直接调用，不要求自定义头。
-pub async fn shutdown(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+pub async fn shutdown(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(c) = check_local(peer.ip(), &headers, false) {
         return forbidden(c);
     }
@@ -127,7 +140,11 @@ pub fn api_router() -> Router<Arc<AppState>> {
 }
 
 fn bad(code: &str, message: impl Into<String>) -> Response {
-    (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": code, "message": message.into()}))).into_response()
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"error": code, "message": message.into()})),
+    )
+        .into_response()
 }
 
 async fn state(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -185,7 +202,11 @@ async fn create_token(State(st): State<Arc<AppState>>, Json(b): Json<NameBody>) 
         if c.tokens.iter().any(|t| t.name == n2) {
             return Err("已有同名令牌".into());
         }
-        c.tokens.push(TokenEntry { name: n2, sha256: hash, created_at: now_iso() });
+        c.tokens.push(TokenEntry {
+            name: n2,
+            sha256: hash,
+            created_at: now_iso(),
+        });
         Ok(())
     });
     match r {
@@ -202,25 +223,39 @@ async fn reset_token(State(st): State<Arc<AppState>>, Path(name): Path<String>) 
     let hash = auth::hash_token(&token);
     let n2 = name.clone();
     let r = st.update_config(move |c| {
-        let t = c.tokens.iter_mut().find(|t| t.name == n2).ok_or("没有这个令牌")?;
+        let t = c
+            .tokens
+            .iter_mut()
+            .find(|t| t.name == n2)
+            .ok_or("没有这个令牌")?;
         t.sha256 = hash;
         t.created_at = now_iso();
         Ok(())
     });
     match r {
         Ok(_) => {
-            st.pending_tokens.lock().unwrap().retain(|(n, _)| n != &name);
+            st.pending_tokens
+                .lock()
+                .unwrap()
+                .retain(|(n, _)| n != &name);
             // 用旧令牌建立的会话作废
             st.sessions.lock().unwrap().retain(|_, s| s.token != name);
             crate::log_info!("重置令牌「{name}」");
             Json(json!({"name": name, "token": token})).into_response()
         }
-        Err(m) => (StatusCode::NOT_FOUND, Json(json!({"error": "token_not_found", "message": m}))).into_response(),
+        Err(m) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "token_not_found", "message": m})),
+        )
+            .into_response(),
     }
 }
 
 async fn ack_token(State(st): State<Arc<AppState>>, Json(b): Json<NameBody>) -> Json<Value> {
-    st.pending_tokens.lock().unwrap().retain(|(n, _)| n != &b.name);
+    st.pending_tokens
+        .lock()
+        .unwrap()
+        .retain(|(n, _)| n != &b.name);
     Json(json!({"ok": true}))
 }
 
@@ -238,7 +273,10 @@ async fn delete_token(State(st): State<Arc<AppState>>, Path(name): Path<String>)
     });
     match r {
         Ok(_) => {
-            st.pending_tokens.lock().unwrap().retain(|(n, _)| n != &name);
+            st.pending_tokens
+                .lock()
+                .unwrap()
+                .retain(|(n, _)| n != &name);
             st.sessions.lock().unwrap().retain(|_, s| s.token != name);
             crate::log_info!("删除令牌「{name}」");
             Json(json!({"ok": true})).into_response()
@@ -248,9 +286,11 @@ async fn delete_token(State(st): State<Arc<AppState>>, Path(name): Path<String>)
             Json(json!({"error": "last_token", "message": "至少保留一个令牌"})),
         )
             .into_response(),
-        Err(m) if m == "not_found" => {
-            (StatusCode::NOT_FOUND, Json(json!({"error": "token_not_found", "message": "没有这个令牌"}))).into_response()
-        }
+        Err(m) if m == "not_found" => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "token_not_found", "message": "没有这个令牌"})),
+        )
+            .into_response(),
         Err(m) => bad("save_failed", m),
     }
 }
@@ -261,9 +301,17 @@ struct AllowBody {
 }
 
 async fn put_allowlist(State(st): State<Arc<AppState>>, Json(b): Json<AllowBody>) -> Response {
-    let lines: Vec<String> = b.lines.iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<String> = b
+        .lines
+        .iter()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
     if let Err(line) = Allowlist::parse(&lines) {
-        return bad("invalid_cidr", format!("这一行不是有效的 IP 或 CIDR：{line}"));
+        return bad(
+            "invalid_cidr",
+            format!("这一行不是有效的 IP 或 CIDR：{line}"),
+        );
     }
     match st.update_config(|c| {
         c.ip_allowlist = lines.clone();
@@ -328,7 +376,11 @@ async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) ->
             return bad("invalid_mirror", m);
         }
     }
-    let p = ProxyConfig { mode: b.mode, manual_url, github_mirror: mirror };
+    let p = ProxyConfig {
+        mode: b.mode,
+        manual_url,
+        github_mirror: mirror,
+    };
     match st.update_config(|c| {
         c.proxy = p.clone();
         Ok(())
@@ -365,7 +417,9 @@ async fn put_retention(State(st): State<Arc<AppState>>, Json(b): Json<RetentionB
 
 async fn audit_list(State(st): State<Arc<AppState>>, Query(f): Query<AuditFilter>) -> Json<Value> {
     let st2 = st.clone();
-    let items = tokio::task::spawn_blocking(move || st2.audit.recent(&f, RECENT_LIMIT)).await.unwrap_or_default();
+    let items = tokio::task::spawn_blocking(move || st2.audit.recent(&f, RECENT_LIMIT))
+        .await
+        .unwrap_or_default();
     Json(json!({"items": items}))
 }
 
@@ -376,8 +430,14 @@ async fn audit_export(State(st): State<Arc<AppState>>) -> Response {
     let fname = format!("loki-cua-audit-{}.jsonl", today.format("%Y-%m-%d"));
     (
         [
-            ("content-type", "application/x-ndjson; charset=utf-8".to_string()),
-            ("content-disposition", format!("attachment; filename=\"{fname}\"")),
+            (
+                "content-type",
+                "application/x-ndjson; charset=utf-8".to_string(),
+            ),
+            (
+                "content-disposition",
+                format!("attachment; filename=\"{fname}\""),
+            ),
         ],
         body,
     )
@@ -388,7 +448,11 @@ async fn driver_retry(State(st): State<Arc<AppState>>) -> Response {
     if st.driver.retry() {
         Json(json!({"ok": true})).into_response()
     } else {
-        (StatusCode::CONFLICT, Json(json!({"error": "not_retryable", "message": "驱动当前状态不能重试"}))).into_response()
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "not_retryable", "message": "驱动当前状态不能重试"})),
+        )
+            .into_response()
     }
 }
 
@@ -413,8 +477,14 @@ mod tests {
         assert!(check_local(lo, &hm(&[("host", "127.0.0.1:18780")]), false).is_ok());
         assert!(check_local(mapped, &HeaderMap::new(), false).is_ok());
         assert!(check_local(v6, &hm(&[("host", "[::1]:18780")]), false).is_ok());
-        assert_eq!(check_local(lan, &hm(&[("host", "127.0.0.1:18780")]), false), Err("forbidden_non_loopback"));
-        assert_eq!(check_local("::ffff:10.0.0.5".parse().unwrap(), &HeaderMap::new(), false), Err("forbidden_non_loopback"));
+        assert_eq!(
+            check_local(lan, &hm(&[("host", "127.0.0.1:18780")]), false),
+            Err("forbidden_non_loopback")
+        );
+        assert_eq!(
+            check_local("::ffff:10.0.0.5".parse().unwrap(), &HeaderMap::new(), false),
+            Err("forbidden_non_loopback")
+        );
     }
 
     #[test]
@@ -423,20 +493,52 @@ mod tests {
         assert!(check_local(lo, &hm(&[("host", "localhost:18780")]), false).is_ok());
         assert!(check_local(lo, &hm(&[("host", "LOCALHOST")]), false).is_ok());
         // DNS 重绑定：域名解析到 127.0.0.1
-        assert_eq!(check_local(lo, &hm(&[("host", "evil.example:18780")]), false), Err("forbidden_host"));
-        assert_eq!(check_local(lo, &hm(&[("host", "10.0.0.5:18780")]), false), Err("forbidden_host"));
-        assert!(check_local(lo, &hm(&[("host", "127.0.0.1:18780"), ("origin", "http://127.0.0.1:18780")]), false).is_ok());
         assert_eq!(
-            check_local(lo, &hm(&[("host", "127.0.0.1:18780"), ("origin", "https://evil.example")]), false),
+            check_local(lo, &hm(&[("host", "evil.example:18780")]), false),
+            Err("forbidden_host")
+        );
+        assert_eq!(
+            check_local(lo, &hm(&[("host", "10.0.0.5:18780")]), false),
+            Err("forbidden_host")
+        );
+        assert!(check_local(
+            lo,
+            &hm(&[
+                ("host", "127.0.0.1:18780"),
+                ("origin", "http://127.0.0.1:18780")
+            ]),
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            check_local(
+                lo,
+                &hm(&[
+                    ("host", "127.0.0.1:18780"),
+                    ("origin", "https://evil.example")
+                ]),
+                false
+            ),
             Err("forbidden_origin")
         );
-        assert_eq!(check_local(lo, &hm(&[("origin", "null")]), false), Err("forbidden_origin"));
+        assert_eq!(
+            check_local(lo, &hm(&[("origin", "null")]), false),
+            Err("forbidden_origin")
+        );
     }
 
     #[test]
     fn mutating_needs_header() {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
-        assert_eq!(check_local(lo, &hm(&[("host", "127.0.0.1:1")]), true), Err("forbidden_missing_header"));
-        assert!(check_local(lo, &hm(&[("host", "127.0.0.1:1"), ("x-loki-cua", "1")]), true).is_ok());
+        assert_eq!(
+            check_local(lo, &hm(&[("host", "127.0.0.1:1")]), true),
+            Err("forbidden_missing_header")
+        );
+        assert!(check_local(
+            lo,
+            &hm(&[("host", "127.0.0.1:1"), ("x-loki-cua", "1")]),
+            true
+        )
+        .is_ok());
     }
 }

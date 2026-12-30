@@ -62,13 +62,19 @@ pub fn effective(cfg: &ProxyConfig) -> (Effective, Detected) {
     match cfg.mode {
         ProxyMode::None => (
             Effective::Direct,
-            Detected { source: "不用代理".into(), url: None },
+            Detected {
+                source: "不用代理".into(),
+                url: None,
+            },
         ),
         ProxyMode::Manual => {
             let u = cfg.manual_url.trim().to_string();
             (
                 Effective::Url(u.clone()),
-                Detected { source: "手动".into(), url: Some(mask_url(&u)) },
+                Detected {
+                    source: "手动".into(),
+                    url: Some(mask_url(&u)),
+                },
             )
         }
         ProxyMode::System => {
@@ -77,7 +83,10 @@ pub fn effective(cfg: &ProxyConfig) -> (Effective, Detected) {
                 Some(u) => Effective::Url(u.clone()),
                 None => Effective::Direct,
             };
-            let shown = Detected { source: d.source.clone(), url: d.url.as_deref().map(mask_url) };
+            let shown = Detected {
+                source: d.source.clone(),
+                url: d.url.as_deref().map(mask_url),
+            };
             (eff, shown)
         }
     }
@@ -95,7 +104,14 @@ fn with_scheme(s: &str, default_scheme: &str) -> String {
 
 /// 环境变量（Linux 优先读；其他系统作为补充）。顺序：HTTPS_PROXY、ALL_PROXY、HTTP_PROXY，各含小写。
 pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<Detected> {
-    for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
         if let Some(v) = get(k) {
             let v = v.trim();
             if !v.is_empty() {
@@ -125,11 +141,17 @@ pub fn from_gsettings(get: impl Fn(&str, &str) -> Option<String>) -> Option<Dete
                 ("org.gnome.system.proxy.socks", "socks5"),
                 ("org.gnome.system.proxy.http", "http"),
             ] {
-                let host = get(schema, "host").map(|v| gs_value(&v)).unwrap_or_default();
-                let port = get(schema, "port").map(|v| gs_value(&v)).unwrap_or_default();
+                let host = get(schema, "host")
+                    .map(|v| gs_value(&v))
+                    .unwrap_or_default();
+                let port = get(schema, "port")
+                    .map(|v| gs_value(&v))
+                    .unwrap_or_default();
                 let port: u16 = port.parse().unwrap_or(0);
                 if !host.is_empty() && port > 0 {
-                    let host = host.trim_start_matches("http://").trim_start_matches("https://");
+                    let host = host
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://");
                     return Some(Detected {
                         source: "GNOME 桌面代理设置".into(),
                         url: Some(format!("{scheme}://{}:{port}", host.trim_end_matches('/'))),
@@ -138,7 +160,10 @@ pub fn from_gsettings(get: impl Fn(&str, &str) -> Option<String>) -> Option<Dete
             }
             None
         }
-        "auto" => Some(Detected { source: "GNOME 桌面代理设置为自动（PAC 暂不支持，按直连）".into(), url: None }),
+        "auto" => Some(Detected {
+            source: "GNOME 桌面代理设置为自动（PAC 暂不支持，按直连）".into(),
+            url: None,
+        }),
         _ => None,
     }
 }
@@ -163,7 +188,11 @@ pub fn from_kioslaverc(text: &str) -> Option<Detected> {
     if kv.get("ProxyType").map(String::as_str) != Some("1") {
         return None;
     }
-    for (k, scheme) in [("httpsProxy", "http"), ("socksProxy", "socks5"), ("httpProxy", "http")] {
+    for (k, scheme) in [
+        ("httpsProxy", "http"),
+        ("socksProxy", "socks5"),
+        ("httpProxy", "http"),
+    ] {
         if let Some(v) = kv.get(k) {
             let v = v.trim();
             if v.is_empty() {
@@ -176,7 +205,10 @@ pub fn from_kioslaverc(text: &str) -> Option<Detected> {
             } else {
                 with_scheme(&v, scheme)
             };
-            return Some(Detected { source: "KDE 桌面代理设置".into(), url: Some(v) });
+            return Some(Detected {
+                source: "KDE 桌面代理设置".into(),
+                url: Some(v),
+            });
         }
     }
     None
@@ -192,8 +224,14 @@ pub fn from_scutil(text: &str) -> Option<Detected> {
     }
     for (prefix, scheme) in [("HTTPS", "http"), ("SOCKS", "socks5"), ("HTTP", "http")] {
         if kv.get(&format!("{prefix}Enable")).map(String::as_str) == Some("1") {
-            let host = kv.get(&format!("{prefix}Proxy")).cloned().unwrap_or_default();
-            let port = kv.get(&format!("{prefix}Port")).and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+            let host = kv
+                .get(&format!("{prefix}Proxy"))
+                .cloned()
+                .unwrap_or_default();
+            let port = kv
+                .get(&format!("{prefix}Port"))
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(0);
             if !host.is_empty() && port > 0 {
                 return Some(Detected {
                     source: "macOS 系统网络代理设置".into(),
@@ -203,7 +241,10 @@ pub fn from_scutil(text: &str) -> Option<Detected> {
         }
     }
     if kv.get("ProxyAutoConfigEnable").map(String::as_str) == Some("1") {
-        return Some(Detected { source: "macOS 系统代理为自动配置（PAC 暂不支持，按直连）".into(), url: None });
+        return Some(Detected {
+            source: "macOS 系统代理为自动配置（PAC 暂不支持，按直连）".into(),
+            url: None,
+        });
     }
     None
 }
@@ -250,7 +291,10 @@ pub fn parse_windows_proxy_list(s: &str) -> Option<String> {
 /// 识别系统代理。
 pub fn detect_system() -> Detected {
     let d = detect_platform();
-    d.unwrap_or(Detected { source: "未识别到系统代理（直连）".into(), url: None })
+    d.unwrap_or(Detected {
+        source: "未识别到系统代理（直连）".into(),
+        url: None,
+    })
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -262,8 +306,12 @@ fn detect_platform() -> Option<Detected> {
         return Some(d);
     }
     let home = std::env::var_os("HOME")?;
-    let kio = std::path::Path::new(&home).join(".config").join("kioslaverc");
-    std::fs::read_to_string(kio).ok().and_then(|t| from_kioslaverc(&t))
+    let kio = std::path::Path::new(&home)
+        .join(".config")
+        .join("kioslaverc");
+    std::fs::read_to_string(kio)
+        .ok()
+        .and_then(|t| from_kioslaverc(&t))
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -340,7 +388,13 @@ mod winhttp {
 
             if auto_detect || pac.is_some() {
                 let agent = wide("loki-cua");
-                let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0);
+                let session = WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                );
                 if !session.is_null() {
                     let mut opts: WINHTTP_AUTOPROXY_OPTIONS = std::mem::zeroed();
                     let pac_w = pac.as_deref().map(wide);
@@ -349,17 +403,23 @@ mod winhttp {
                         opts.lpszAutoConfigUrl = p.as_ptr();
                     } else {
                         opts.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
-                        opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+                        opts.dwAutoDetectFlags =
+                            WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
                     }
                     opts.fAutoLogonIfChallenged = 1;
                     let mut info: WINHTTP_PROXY_INFO = std::mem::zeroed();
                     let u = wide(url);
-                    let ok = WinHttpGetProxyForUrl(session, u.as_ptr(), &mut opts, &mut info) != FALSE;
+                    let ok =
+                        WinHttpGetProxyForUrl(session, u.as_ptr(), &mut opts, &mut info) != FALSE;
                     WinHttpCloseHandle(session);
                     if ok {
                         let list = take(info.lpszProxy);
                         let _ = take(info.lpszProxyBypass);
-                        let src = if pac.is_some() { "Windows 系统代理（PAC）" } else { "Windows 系统代理（自动检测）" };
+                        let src = if pac.is_some() {
+                            "Windows 系统代理（PAC）"
+                        } else {
+                            "Windows 系统代理（自动检测）"
+                        };
                         return Some(Detected {
                             source: src.into(),
                             url: list.as_deref().and_then(parse_windows_proxy_list),
@@ -369,7 +429,10 @@ mod winhttp {
             }
             if let Some(m) = manual {
                 if let Some(u) = parse_windows_proxy_list(&m) {
-                    return Some(Detected { source: "Windows 系统代理".into(), url: Some(u) });
+                    return Some(Detected {
+                        source: "Windows 系统代理".into(),
+                        url: Some(u),
+                    });
                 }
             }
             None
@@ -384,14 +447,22 @@ mod tests {
 
     #[test]
     fn env_order_and_scheme() {
-        let env: HashMap<&str, &str> = [("HTTP_PROXY", "10.0.0.1:8080"), ("https_proxy", "http://p:3128")].into();
+        let env: HashMap<&str, &str> = [
+            ("HTTP_PROXY", "10.0.0.1:8080"),
+            ("https_proxy", "http://p:3128"),
+        ]
+        .into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("http://p:3128"));
         assert_eq!(d.source, "环境变量 https_proxy");
         let env: HashMap<&str, &str> = [("HTTP_PROXY", "10.0.0.1:8080")].into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("http://10.0.0.1:8080"));
-        let env: HashMap<&str, &str> = [("ALL_PROXY", "socks5://127.0.0.1:1080"), ("HTTP_PROXY", "x:1")].into();
+        let env: HashMap<&str, &str> = [
+            ("ALL_PROXY", "socks5://127.0.0.1:1080"),
+            ("HTTP_PROXY", "x:1"),
+        ]
+        .into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("socks5://127.0.0.1:1080"));
         let env: HashMap<&str, &str> = [("HTTPS_PROXY", "  ")].into();
@@ -420,9 +491,11 @@ mod tests {
         .into();
         let d = from_gsettings(|s, k| kv2.get(&(s, k)).map(|v| v.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("http://proxy.lan:3128"));
-        let none: HashMap<(&str, &str), &str> = [(("org.gnome.system.proxy", "mode"), "'none'")].into();
+        let none: HashMap<(&str, &str), &str> =
+            [(("org.gnome.system.proxy", "mode"), "'none'")].into();
         assert!(from_gsettings(|s, k| none.get(&(s, k)).map(|v| v.to_string())).is_none());
-        let auto: HashMap<(&str, &str), &str> = [(("org.gnome.system.proxy", "mode"), "'auto'")].into();
+        let auto: HashMap<(&str, &str), &str> =
+            [(("org.gnome.system.proxy", "mode"), "'auto'")].into();
         let d = from_gsettings(|s, k| auto.get(&(s, k)).map(|v| v.to_string())).unwrap();
         assert!(d.url.is_none());
     }
@@ -430,9 +503,15 @@ mod tests {
     #[test]
     fn kioslaverc() {
         let t = "[General]\nx=1\n[Proxy Settings]\nProxyType=1\nhttpProxy=http://10.0.0.12 10808\nhttpsProxy=http://10.0.0.12:10809\nsocksProxy=\n";
-        assert_eq!(from_kioslaverc(t).unwrap().url.as_deref(), Some("http://10.0.0.12:10809"));
+        assert_eq!(
+            from_kioslaverc(t).unwrap().url.as_deref(),
+            Some("http://10.0.0.12:10809")
+        );
         let t = "[Proxy Settings]\nProxyType=1\nsocksProxy=socks://10.0.0.12 1080\n";
-        assert_eq!(from_kioslaverc(t).unwrap().url.as_deref(), Some("socks5://10.0.0.12:1080"));
+        assert_eq!(
+            from_kioslaverc(t).unwrap().url.as_deref(),
+            Some("socks5://10.0.0.12:1080")
+        );
         let t = "[Proxy Settings]\nProxyType=0\nhttpProxy=http://a 1\n";
         assert!(from_kioslaverc(t).is_none());
     }
@@ -440,9 +519,16 @@ mod tests {
     #[test]
     fn scutil() {
         let t = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7891\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 0\n}\n";
-        assert_eq!(from_scutil(t).unwrap().url.as_deref(), Some("http://127.0.0.1:7891"));
-        let t = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 10.1.1.1\n}\n";
-        assert_eq!(from_scutil(t).unwrap().url.as_deref(), Some("socks5://10.1.1.1:1080"));
+        assert_eq!(
+            from_scutil(t).unwrap().url.as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        let t =
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 10.1.1.1\n}\n";
+        assert_eq!(
+            from_scutil(t).unwrap().url.as_deref(),
+            Some("socks5://10.1.1.1:1080")
+        );
         let t = "<dictionary> {\n  HTTPEnable : 0\n}\n";
         assert!(from_scutil(t).is_none());
         let t = "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://x/pac\n}\n";
@@ -451,15 +537,27 @@ mod tests {
 
     #[test]
     fn windows_lists() {
-        assert_eq!(parse_windows_proxy_list("10.0.0.12:10808").as_deref(), Some("http://10.0.0.12:10808"));
+        assert_eq!(
+            parse_windows_proxy_list("10.0.0.12:10808").as_deref(),
+            Some("http://10.0.0.12:10808")
+        );
         assert_eq!(
             parse_windows_proxy_list("http=a:1;https=b:2;socks=c:3").as_deref(),
             Some("http://b:2")
         );
-        assert_eq!(parse_windows_proxy_list("http=a:1;socks=c:3").as_deref(), Some("http://a:1"));
-        assert_eq!(parse_windows_proxy_list("socks=c:3").as_deref(), Some("socks5://c:3"));
+        assert_eq!(
+            parse_windows_proxy_list("http=a:1;socks=c:3").as_deref(),
+            Some("http://a:1")
+        );
+        assert_eq!(
+            parse_windows_proxy_list("socks=c:3").as_deref(),
+            Some("socks5://c:3")
+        );
         assert_eq!(parse_windows_proxy_list("DIRECT"), None);
-        assert_eq!(parse_windows_proxy_list("p1:80 p2:81").as_deref(), Some("http://p1:80"));
+        assert_eq!(
+            parse_windows_proxy_list("p1:80 p2:81").as_deref(),
+            Some("http://p1:80")
+        );
         assert_eq!(parse_windows_proxy_list(""), None);
     }
 

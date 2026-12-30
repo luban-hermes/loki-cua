@@ -7,17 +7,27 @@ pub const PLATFORMS: &[&str] = &["windows-x64", "linux-x64", "macos-arm64"];
 
 /// 标签 `v0.1.0-rc.1` → 版本 `0.1.0-rc.1`。
 pub fn tag_to_version(tag: &str) -> Result<String, String> {
-    let v = tag.strip_prefix('v').ok_or_else(|| format!("标签要以 v 开头：{tag}"))?;
+    let v = tag
+        .strip_prefix('v')
+        .ok_or_else(|| format!("标签要以 v 开头：{tag}"))?;
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (v, None),
     };
     let nums: Vec<&str> = core.split('.').collect();
-    if nums.len() != 3 || nums.iter().any(|n| n.is_empty() || !n.chars().all(|c| c.is_ascii_digit())) {
+    if nums.len() != 3
+        || nums
+            .iter()
+            .any(|n| n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()))
+    {
         return Err(format!("标签不是 vX.Y.Z[-预发布] 格式：{tag}"));
     }
     if let Some(p) = pre {
-        if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        if p.is_empty()
+            || !p
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
             return Err(format!("预发布部分不合法：{tag}"));
         }
     }
@@ -26,7 +36,11 @@ pub fn tag_to_version(tag: &str) -> Result<String, String> {
 
 /// 安装包名：`loki-cua-<标签>-<系统>-<架构>.<zip|tar.gz>`（Windows 用 zip）。
 pub fn asset_name(tag: &str, platform: &str) -> String {
-    let ext = if platform.starts_with("windows") { "zip" } else { "tar.gz" };
+    let ext = if platform.starts_with("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
     format!("{PLUGIN_ID}-{tag}-{platform}.{ext}")
 }
 
@@ -61,7 +75,9 @@ fn valid_id(id: &str) -> bool {
     let b = id.as_bytes();
     (2..=40).contains(&b.len())
         && b[0].is_ascii_lowercase()
-        && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn valid_entry_path(p: &str) -> bool {
@@ -85,11 +101,18 @@ pub fn validate(m: &Value) -> Result<(), String> {
         return Err(format!("id 不符合 ^[a-z][a-z0-9-]{{1,39}}$：{id}"));
     }
     for k in ["name", "version"] {
-        if m.get(k).and_then(Value::as_str).map(str::is_empty).unwrap_or(true) {
+        if m.get(k)
+            .and_then(Value::as_str)
+            .map(str::is_empty)
+            .unwrap_or(true)
+        {
             return Err(format!("缺少 {k}"));
         }
     }
-    let entry = m.get("entry").and_then(Value::as_object).ok_or("缺少 entry")?;
+    let entry = m
+        .get("entry")
+        .and_then(Value::as_object)
+        .ok_or("缺少 entry")?;
     if entry.is_empty() {
         return Err("entry 至少一个键".into());
     }
@@ -103,12 +126,19 @@ pub fn validate(m: &Value) -> Result<(), String> {
         }
     }
     if let Some(a) = m.get("args") {
-        if !a.as_array().map(|x| x.iter().all(Value::is_string)).unwrap_or(false) {
+        if !a
+            .as_array()
+            .map(|x| x.iter().all(Value::is_string))
+            .unwrap_or(false)
+        {
             return Err("args 要是字符串数组".into());
         }
     }
     for k in ["health_url", "shutdown_url", "settings_url"] {
-        let u = m.get(k).and_then(Value::as_str).ok_or(format!("缺少 {k}"))?;
+        let u = m
+            .get(k)
+            .and_then(Value::as_str)
+            .ok_or(format!("缺少 {k}"))?;
         if !u.starts_with("http://127.0.0.1:") {
             return Err(format!("{k} 只许 http://127.0.0.1: 开头"));
         }
@@ -120,7 +150,9 @@ pub fn validate(m: &Value) -> Result<(), String> {
 pub fn sha256sums(entries: &[(String, String)]) -> String {
     let mut v: Vec<&(String, String)> = entries.iter().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    v.iter().map(|(name, hex)| format!("{hex}  {name}\n")).collect()
+    v.iter()
+        .map(|(name, hex)| format!("{hex}  {name}\n"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -140,9 +172,18 @@ mod tests {
 
     #[test]
     fn asset_names_match_r14() {
-        assert_eq!(asset_name("v0.1.0-rc.1", "windows-x64"), "loki-cua-v0.1.0-rc.1-windows-x64.zip");
-        assert_eq!(asset_name("v0.1.0-rc.1", "linux-x64"), "loki-cua-v0.1.0-rc.1-linux-x64.tar.gz");
-        assert_eq!(asset_name("v0.1.0-rc.1", "macos-arm64"), "loki-cua-v0.1.0-rc.1-macos-arm64.tar.gz");
+        assert_eq!(
+            asset_name("v0.1.0-rc.1", "windows-x64"),
+            "loki-cua-v0.1.0-rc.1-windows-x64.zip"
+        );
+        assert_eq!(
+            asset_name("v0.1.0-rc.1", "linux-x64"),
+            "loki-cua-v0.1.0-rc.1-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            asset_name("v0.1.0-rc.1", "macos-arm64"),
+            "loki-cua-v0.1.0-rc.1-macos-arm64.tar.gz"
+        );
     }
 
     #[test]
@@ -194,12 +235,19 @@ mod tests {
         ]);
         assert_eq!(
             s,
-            format!("{}  loki-cua-v1.0.0-linux-x64.tar.gz\n{}  loki-plugin.json\n", "a".repeat(64), "b".repeat(64))
+            format!(
+                "{}  loki-cua-v1.0.0-linux-x64.tar.gz\n{}  loki-plugin.json\n",
+                "a".repeat(64),
+                "b".repeat(64)
+            )
         );
     }
 
     #[test]
     fn cargo_version_is_a_valid_tag_version() {
-        assert_eq!(tag_to_version(&format!("v{}", crate::VERSION)).unwrap(), crate::VERSION);
+        assert_eq!(
+            tag_to_version(&format!("v{}", crate::VERSION)).unwrap(),
+            crate::VERSION
+        );
     }
 }

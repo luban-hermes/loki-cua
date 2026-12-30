@@ -36,7 +36,10 @@ pub fn parse_bearer(header: &str) -> Option<&str> {
 
 /// 核对令牌：算出摘要后与每个已存摘要做常量时间比较，不提前退出；
 /// 返回匹配的令牌名。`stored` 为 (名称, sha256 十六进制)。
-pub fn verify_token<'a>(presented: &str, stored: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+pub fn verify_token<'a>(
+    presented: &str,
+    stored: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
     let digest = Sha256::digest(presented.as_bytes());
     let mut found: Option<String> = None;
     for (name, hash_hex) in stored {
@@ -141,8 +144,12 @@ mod tests {
     fn token_is_32_bytes_base64url() {
         let t = generate_token();
         assert_eq!(t.len(), 43);
-        assert!(t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&t).unwrap();
+        assert!(t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&t)
+            .unwrap();
         assert_eq!(raw.len(), 32);
         assert_ne!(t, generate_token());
     }
@@ -161,7 +168,10 @@ mod tests {
         let b = generate_token();
         let ha = hash_token(&a);
         let hb = hash_token(&b);
-        let stored = vec![("默认".to_string(), ha.clone()), ("同事".to_string(), hb.clone())];
+        let stored = vec![
+            ("默认".to_string(), ha.clone()),
+            ("同事".to_string(), hb.clone()),
+        ];
         let it = || stored.iter().map(|(n, h)| (n.as_str(), h.as_str()));
         assert_eq!(verify_token(&a, it()).as_deref(), Some("默认"));
         assert_eq!(verify_token(&b, it()).as_deref(), Some("同事"));
@@ -172,7 +182,10 @@ mod tests {
         assert_eq!(verify_token(&ha, it()), None);
         // 摘要损坏的条目不会误匹配
         let bad = vec![("坏".to_string(), "zz".to_string())];
-        assert_eq!(verify_token(&a, bad.iter().map(|(n, h)| (n.as_str(), h.as_str()))), None);
+        assert_eq!(
+            verify_token(&a, bad.iter().map(|(n, h)| (n.as_str(), h.as_str()))),
+            None
+        );
         // 没有令牌时一律不通过
         assert_eq!(verify_token(&a, std::iter::empty()), None);
     }
@@ -261,9 +274,15 @@ mod tests {
 
     #[test]
     fn invalid_lines_reported() {
-        assert_eq!(Allowlist::parse(&["10.0.0.0/8", "10.0.0.0/33"]).unwrap_err(), "10.0.0.0/33");
+        assert_eq!(
+            Allowlist::parse(&["10.0.0.0/8", "10.0.0.0/33"]).unwrap_err(),
+            "10.0.0.0/33"
+        );
         assert_eq!(Allowlist::parse(&["abc"]).unwrap_err(), "abc");
-        assert_eq!(Allowlist::parse(&["2001:db8::/129"]).unwrap_err(), "2001:db8::/129");
+        assert_eq!(
+            Allowlist::parse(&["2001:db8::/129"]).unwrap_err(),
+            "2001:db8::/129"
+        );
         assert_eq!(Allowlist::parse(&["1.2.3.4/"]).unwrap_err(), "1.2.3.4/");
     }
 

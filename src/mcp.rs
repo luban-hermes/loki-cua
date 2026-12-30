@@ -30,10 +30,20 @@ struct Reply {
 
 impl Reply {
     fn json(status: StatusCode, body: Value, result: impl Into<String>) -> Self {
-        Self { status, body: Some(body), result: result.into(), headers: Vec::new() }
+        Self {
+            status,
+            body: Some(body),
+            result: result.into(),
+            headers: Vec::new(),
+        }
     }
     fn empty(status: StatusCode, result: impl Into<String>) -> Self {
-        Self { status, body: None, result: result.into(), headers: Vec::new() }
+        Self {
+            status,
+            body: None,
+            result: result.into(),
+            headers: Vec::new(),
+        }
     }
 }
 
@@ -48,12 +58,19 @@ fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value
 /// 驱动应答对应的审计结果：`ok`、工具返回的错误码，或 `rpc_error_<code>`。
 pub fn classify_result(resp: &Value) -> String {
     if let Some(e) = resp.get("error") {
-        return format!("rpc_error_{}", e.get("code").and_then(Value::as_i64).unwrap_or(0));
+        return format!(
+            "rpc_error_{}",
+            e.get("code").and_then(Value::as_i64).unwrap_or(0)
+        );
     }
     let r = &resp["result"];
     if r.get("isError").and_then(Value::as_bool) == Some(true) {
         // agent-desktop 的工具结果是 JSON 信封：{"ok":false,"error":{"code":"STALE_REF",...}}
-        if let Some(text) = r["content"].get(0).and_then(|c| c.get("text")).and_then(Value::as_str) {
+        if let Some(text) = r["content"]
+            .get(0)
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
             if let Ok(env) = serde_json::from_str::<Value>(text) {
                 if let Some(code) = env["error"]["code"].as_str() {
                     return code.to_string();
@@ -74,24 +91,41 @@ pub async fn handle(
 ) -> Response {
     let started = Instant::now();
     let ip = normalize_ip(peer.ip());
-    let parsed: Option<Value> = if body.is_empty() { None } else { serde_json::from_slice(&body).ok() };
+    let parsed: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
     let msg = parsed.as_ref().filter(|v| v.is_object());
-    let rpc_method = msg.and_then(|m| m.get("method")).and_then(Value::as_str).unwrap_or("").to_string();
+    let rpc_method = msg
+        .and_then(|m| m.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let tool = if rpc_method == "tools/call" {
-        msg.and_then(|m| m["params"]["name"].as_str()).unwrap_or("").to_string()
+        msg.and_then(|m| m["params"]["name"].as_str())
+            .unwrap_or("")
+            .to_string()
     } else {
         String::new()
     };
     let args = if rpc_method == "tools/call" {
-        msg.map(|m| sanitize_args(&m["params"]["arguments"])).unwrap_or(Value::Null)
+        msg.map(|m| sanitize_args(&m["params"]["arguments"]))
+            .unwrap_or(Value::Null)
     } else {
-        msg.and_then(|m| m.get("params")).map(sanitize_args).unwrap_or(Value::Null)
+        msg.and_then(|m| m.get("params"))
+            .map(sanitize_args)
+            .unwrap_or(Value::Null)
     };
     let mut audit = AuditRecord {
         time: crate::config::now_iso(),
         ip: ip.to_string(),
         token: String::new(),
-        method: if method == Method::POST { rpc_method.clone() } else { format!("HTTP {method}") },
+        method: if method == Method::POST {
+            rpc_method.clone()
+        } else {
+            format!("HTTP {method}")
+        },
         tool,
         args,
         result: String::new(),
@@ -101,7 +135,10 @@ pub async fn handle(
 
     let reply = process(&st, ip, &method, &headers, parsed.as_ref(), &mut audit).await;
 
-    let body_bytes = reply.body.as_ref().map(|b| serde_json::to_vec(b).unwrap_or_default());
+    let body_bytes = reply
+        .body
+        .as_ref()
+        .map(|b| serde_json::to_vec(b).unwrap_or_default());
     audit.result = reply.result.clone();
     audit.duration_ms = started.elapsed().as_millis() as u64;
     audit.result_bytes = body_bytes.as_ref().map(|b| b.len() as u64);
@@ -131,48 +168,95 @@ async fn process(
     let id = parsed.and_then(|m| m.get("id")).unwrap_or(&null).clone();
 
     if st.is_shutting_down() {
-        return Reply::json(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "shutting_down"}), "shutting_down");
+        return Reply::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "shutting_down"}),
+            "shutting_down",
+        );
     }
 
     // 1. IP 白名单（只作用于 /mcp）
     let (allow, tokens) = {
         let c = st.cfg.read().unwrap();
-        (c.allowlist(), c.tokens.iter().map(|t| (t.name.clone(), t.sha256.clone())).collect::<Vec<_>>())
+        (
+            c.allowlist(),
+            c.tokens
+                .iter()
+                .map(|t| (t.name.clone(), t.sha256.clone()))
+                .collect::<Vec<_>>(),
+        )
     };
     if !allow.allows(ip) {
-        return Reply::json(StatusCode::FORBIDDEN, json!({"error": "ip_not_allowed"}), "ip_not_allowed");
+        return Reply::json(
+            StatusCode::FORBIDDEN,
+            json!({"error": "ip_not_allowed"}),
+            "ip_not_allowed",
+        );
     }
 
     // 2. 令牌
-    let presented = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(parse_bearer);
+    let presented = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_bearer);
     let Some(presented) = presented else {
-        let mut r = Reply::json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}), "token_missing");
-        r.headers.push(("www-authenticate", "Bearer realm=\"loki-cua\"".into()));
+        let mut r = Reply::json(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "unauthorized"}),
+            "token_missing",
+        );
+        r.headers
+            .push(("www-authenticate", "Bearer realm=\"loki-cua\"".into()));
         return r;
     };
-    let Some(token_name) = verify_token(presented, tokens.iter().map(|(n, h)| (n.as_str(), h.as_str()))) else {
-        let mut r = Reply::json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}), "token_invalid");
-        r.headers.push(("www-authenticate", "Bearer realm=\"loki-cua\", error=\"invalid_token\"".into()));
+    let Some(token_name) = verify_token(
+        presented,
+        tokens.iter().map(|(n, h)| (n.as_str(), h.as_str())),
+    ) else {
+        let mut r = Reply::json(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "unauthorized"}),
+            "token_invalid",
+        );
+        r.headers.push((
+            "www-authenticate",
+            "Bearer realm=\"loki-cua\", error=\"invalid_token\"".into(),
+        ));
         return r;
     };
     audit.token = token_name.clone();
 
     // 3. 协议版本头
-    if let Some(v) = headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+    {
         if !SUPPORTED_VERSIONS.contains(&v) {
             return Reply::json(
                 StatusCode::BAD_REQUEST,
-                rpc_error(&id, -32600, "unsupported MCP-Protocol-Version", Some(json!({"supported": SUPPORTED_VERSIONS}))),
+                rpc_error(
+                    &id,
+                    -32600,
+                    "unsupported MCP-Protocol-Version",
+                    Some(json!({"supported": SUPPORTED_VERSIONS})),
+                ),
                 "unsupported_protocol_version",
             );
         }
     }
 
     // 4. 会话
-    let session_id = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let session_id = headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     if let Some(sid) = &session_id {
         if !st.touch_session(sid) {
-            return Reply::json(StatusCode::NOT_FOUND, json!({"error": "session_not_found"}), "session_not_found");
+            return Reply::json(
+                StatusCode::NOT_FOUND,
+                json!({"error": "session_not_found"}),
+                "session_not_found",
+            );
         }
     }
 
@@ -184,7 +268,11 @@ async fn process(
                     st.sessions.lock().unwrap().remove(&sid);
                     Reply::empty(StatusCode::OK, "ok")
                 }
-                None => Reply::json(StatusCode::BAD_REQUEST, json!({"error": "missing_session"}), "missing_session"),
+                None => Reply::json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "missing_session"}),
+                    "missing_session",
+                ),
             };
         }
         _ => {
@@ -195,12 +283,21 @@ async fn process(
     }
 
     let Some(msg) = parsed else {
-        return Reply::json(StatusCode::BAD_REQUEST, rpc_error(&null, -32700, "Parse error", None), "parse_error");
+        return Reply::json(
+            StatusCode::BAD_REQUEST,
+            rpc_error(&null, -32700, "Parse error", None),
+            "parse_error",
+        );
     };
     if msg.is_array() {
         return Reply::json(
             StatusCode::BAD_REQUEST,
-            rpc_error(&null, -32600, "JSON-RPC batch is not supported (MCP 2025-06-18)", None),
+            rpc_error(
+                &null,
+                -32600,
+                "JSON-RPC batch is not supported (MCP 2025-06-18)",
+                None,
+            ),
             "batch_not_supported",
         );
     }
@@ -215,8 +312,14 @@ async fn process(
 
     match m {
         "initialize" => {
-            let asked = msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION);
-            let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
+            let asked = msg["params"]["protocolVersion"]
+                .as_str()
+                .unwrap_or(PROTOCOL_VERSION);
+            let version = if SUPPORTED_VERSIONS.contains(&asked) {
+                asked
+            } else {
+                PROTOCOL_VERSION
+            };
             let mut result = json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
@@ -226,11 +329,19 @@ async fn process(
                 result["instructions"] = Value::String(ins);
             }
             let sid = st.new_session(Session::new(&token_name, &audit.ip));
-            let mut r = Reply::json(StatusCode::OK, json!({"jsonrpc": "2.0", "id": id, "result": result}), "ok");
+            let mut r = Reply::json(
+                StatusCode::OK,
+                json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                "ok",
+            );
             r.headers.push(("mcp-session-id", sid));
             r
         }
-        "ping" => Reply::json(StatusCode::OK, json!({"jsonrpc": "2.0", "id": id, "result": {}}), "ok"),
+        "ping" => Reply::json(
+            StatusCode::OK,
+            json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            "ok",
+        ),
         "tools/list" | "tools/call" => {
             let params = msg.get("params").cloned();
             let exclusive = m == "tools/call";
@@ -243,13 +354,21 @@ async fn process(
                 Err(e) => driver_error_reply(&id, &e),
             }
         }
-        _ => Reply::json(StatusCode::OK, rpc_error(&id, -32601, "Method not found", None), "method_not_found"),
+        _ => Reply::json(
+            StatusCode::OK,
+            rpc_error(&id, -32601, "Method not found", None),
+            "method_not_found",
+        ),
     }
 }
 
 fn driver_error_reply(id: &Value, e: &DriverError) -> Reply {
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-    Reply::json(status, rpc_error(id, -32000, e.code(), Some(json!({"reason": e.message()}))), e.code())
+    Reply::json(
+        status,
+        rpc_error(id, -32000, e.code(), Some(json!({"reason": e.message()}))),
+        e.code(),
+    )
 }
 
 #[cfg(test)]
@@ -259,14 +378,21 @@ mod tests {
     #[test]
     fn classify() {
         assert_eq!(classify_result(&json!({"result": {"content": []}})), "ok");
-        assert_eq!(classify_result(&json!({"error": {"code": -32602, "message": "x"}})), "rpc_error_-32602");
+        assert_eq!(
+            classify_result(&json!({"error": {"code": -32602, "message": "x"}})),
+            "rpc_error_-32602"
+        );
         let env = json!({"ok": false, "error": {"code": "STALE_REF"}}).to_string();
         assert_eq!(
-            classify_result(&json!({"result": {"isError": true, "content": [{"type": "text", "text": env}]}})),
+            classify_result(
+                &json!({"result": {"isError": true, "content": [{"type": "text", "text": env}]}})
+            ),
             "STALE_REF"
         );
         assert_eq!(
-            classify_result(&json!({"result": {"isError": true, "content": [{"type": "text", "text": "plain"}]}})),
+            classify_result(
+                &json!({"result": {"isError": true, "content": [{"type": "text", "text": "plain"}]}})
+            ),
             "tool_error"
         );
     }

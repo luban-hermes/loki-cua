@@ -27,7 +27,11 @@ pub struct Session {
 
 impl Session {
     pub fn new(token: &str, ip: &str) -> Self {
-        Self { token: token.into(), ip: ip.into(), last_seen: Instant::now() }
+        Self {
+            token: token.into(),
+            ip: ip.into(),
+            last_seen: Instant::now(),
+        }
     }
 }
 
@@ -80,12 +84,16 @@ impl AppState {
     }
 
     /// 改配置：校验通过才保存并替换内存里的配置。
-    pub fn update_config(&self, f: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<Config, String> {
+    pub fn update_config(
+        &self,
+        f: impl FnOnce(&mut Config) -> Result<(), String>,
+    ) -> Result<Config, String> {
         let mut g = self.cfg.write().unwrap();
         let mut next = g.clone();
         f(&mut next)?;
         next.validate()?;
-        next.save(&self.paths.config()).map_err(|e| format!("保存配置失败：{e}"))?;
+        next.save(&self.paths.config())
+            .map_err(|e| format!("保存配置失败：{e}"))?;
         *g = next.clone();
         Ok(next)
     }
@@ -106,7 +114,11 @@ pub fn ensure_default_token(cfg: &mut Config) -> Option<(String, String)> {
         return None;
     }
     let t = auth::generate_token();
-    cfg.tokens.push(TokenEntry { name: "默认".into(), sha256: auth::hash_token(&t), created_at: now_iso() });
+    cfg.tokens.push(TokenEntry {
+        name: "默认".into(),
+        sha256: auth::hash_token(&t),
+        created_at: now_iso(),
+    });
     Some(("默认".into(), t))
 }
 
@@ -138,7 +150,10 @@ async fn healthz(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 /// 已绑定的监听器上跑服务，直到收到停止请求。返回前已停驱动、删 runtime.json。
-pub async fn run(listener: tokio::net::TcpListener, opts: ServeOptions) -> std::io::Result<Arc<AppState>> {
+pub async fn run(
+    listener: tokio::net::TcpListener,
+    opts: ServeOptions,
+) -> std::io::Result<Arc<AppState>> {
     let (state, fut) = start(listener, opts)?;
     fut.await;
     Ok(state)
@@ -214,7 +229,10 @@ pub fn start(
 
 pub fn write_runtime(paths: &DataPaths, port: u16, started_at: &str) -> std::io::Result<()> {
     let v = json!({"port": port, "pid": std::process::id(), "started_at": started_at});
-    crate::paths::write_atomic(&paths.runtime(), serde_json::to_string(&v).unwrap().as_bytes())
+    crate::paths::write_atomic(
+        &paths.runtime(),
+        serde_json::to_string(&v).unwrap().as_bytes(),
+    )
 }
 
 pub fn remove_runtime(paths: &DataPaths) {

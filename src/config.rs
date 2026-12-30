@@ -102,8 +102,8 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(ConfigError::Corrupt(format!("读取失败：{e}"))),
         };
-        let text = String::from_utf8(text)
-            .map_err(|_| ConfigError::Corrupt("不是 UTF-8 文本".into()))?;
+        let text =
+            String::from_utf8(text).map_err(|_| ConfigError::Corrupt("不是 UTF-8 文本".into()))?;
         let cfg = Self::parse(&text)?;
         Ok(Some(cfg))
     }
@@ -134,7 +134,8 @@ impl Config {
         }
         let mut names = std::collections::HashSet::new();
         for t in &self.tokens {
-            crate::auth::validate_token_name(&t.name).map_err(|e| format!("令牌「{}」：{e}", t.name))?;
+            crate::auth::validate_token_name(&t.name)
+                .map_err(|e| format!("令牌「{}」：{e}", t.name))?;
             if t.sha256.len() != 64 || !t.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(format!("令牌「{}」的 sha256 格式不对", t.name));
             }
@@ -198,14 +199,19 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 
     #[test]
     fn missing_is_none() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Config::load(&dir.path().join("nope.toml")).unwrap().is_none());
+        assert!(Config::load(&dir.path().join("nope.toml"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -216,7 +222,9 @@ mod tests {
         assert!(Config::parse("ip_allowlist = [\"10.0.0.0/40\"]").is_err());
         assert!(Config::parse("audit_retention_days = 0").is_err());
         assert!(Config::parse("audit_retention_days = 366").is_err());
-        assert!(Config::parse("[[tokens]]\nname = \"a\"\nsha256 = \"12\"\ncreated_at = \"x\"").is_err());
+        assert!(
+            Config::parse("[[tokens]]\nname = \"a\"\nsha256 = \"12\"\ncreated_at = \"x\"").is_err()
+        );
         assert!(Config::parse("this is not toml ===").is_err());
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
