@@ -1,4 +1,6 @@
 # 临时（#2001）：macOS 上只跑 settings_cross_site_protection 50 次。合并前从分支删掉。
+# loop：本分支代码（修复后），50 次必须全过。
+# baseline：同一份测试，但 src/ 换回 main 未修的版本，只取证（不判失败）。
 name: tmp-2001-loop
 
 on:
@@ -14,23 +16,37 @@ concurrency:
 
 jobs:
   loop:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed, baseline]
+    name: ${{ matrix.variant }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: baseline：src/ 换回 main 未修的版本（c430ae0）
+        if: matrix.variant == 'baseline'
+        run: git checkout c430ae0 -- src/ && git status --short
       - name: Rust 工具链
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc -V
-      - name: 编译测试
-        run: cargo test --locked --test http --no-run
+      - name: 编译测试和假驱动
+        run: |
+          cargo build --locked --examples
+          cargo test --locked --test http --no-run
       - name: 取证：拒绝后请求体晚到，setsockopt 返回什么
         continue-on-error: true
         run: cargo test --locked --test http tmp_2001_einval_demo -- --ignored --nocapture --exact
       - name: 回归：拒绝前读完请求体、连接可复用
-        continue-on-error: true
+        continue-on-error: ${{ matrix.variant == 'baseline' }}
         run: cargo test --locked --test http rejected_settings_request_drains_body_and_keeps_connection -- --exact
       - name: settings_cross_site_protection × 50
+        env:
+          STRICT: ${{ matrix.variant == 'fixed' }}
         run: |
           fail=0
           for i in $(seq 1 50); do
@@ -40,5 +56,5 @@ jobs:
               fail=$((fail+1)); echo "第 $i 次：失败"; grep -E "panicked|请求失败|os error" out.txt || true
             fi
           done
-          echo "结果：50 次中失败 $fail 次"
-          test "$fail" -eq 0
+          echo "结果（${{ matrix.variant }}）：50 次中失败 $fail 次"
+          if [ "$STRICT" = "true" ]; then test "$fail" -eq 0; fi

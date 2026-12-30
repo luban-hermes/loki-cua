@@ -802,7 +802,7 @@ async fn rejected_settings_request_drains_body_and_keeps_connection() {
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let head = format!(
             "POST /api/settings/tokens HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Loki-CUA: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            loki_cua::server::MAX_BODY_BYTES + 1
+            loki_cua::mcp::MAX_BODY_BYTES + 1
         );
         c.write_all(head.as_bytes()).unwrap();
         let mut out = Vec::new();
