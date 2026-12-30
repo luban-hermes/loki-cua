@@ -821,34 +821,6 @@ async fn rejected_settings_request_drains_body_and_keeps_connection() {
     s.stop().await;
 }
 
-/// 临时（#2001 取证，修复提交里删掉）：拒绝后请求体晚到 → 连接被对端重置 →
-/// 再调 setsockopt（ureq 每次读前都设读超时）看返回什么。macOS 上预期 EINVAL。
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn tmp_2001_einval_demo() {
-    let s = start(Opts::default()).await;
-    let port = s.addr.port();
-    let r = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        c.set_nodelay(true).unwrap();
-        let body = r#"{"lines":[]}"#;
-        let head = format!("PUT /api/settings/allowlist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nX-Loki-CUA: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
-        c.write_all(head.as_bytes()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        let w = c.write_all(body.as_bytes());
-        std::thread::sleep(Duration::from_millis(300));
-        let t = c.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut buf = [0u8; 4096];
-        let rd = c.read(&mut buf).map(|n| String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string());
-        format!("write_body={w:?} set_read_timeout={t:?} read={rd:?}")
-    })
-    .await
-    .unwrap();
-    eprintln!("TMP2001 {} {r}", std::env::consts::OS);
-    s.stop().await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_rejects_non_loopback() {
     let ips = loki_cua::netinfo::lan_ips();
