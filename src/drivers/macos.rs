@@ -577,6 +577,7 @@ mod tests {
         assert!(!d.contains("CuaDriver"), "{d}");
     }
 
+    #[cfg(unix)] // 路径按 Unix 写（daemon 只用于 macOS）
     #[test]
     fn daemon_paths_and_open_args() {
         let p = DaemonPaths::new(Path::new("/U/a/loki-cua/drivers"), "cua-driver");

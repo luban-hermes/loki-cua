@@ -1221,6 +1221,7 @@ mod tests {
 
     /// 驱动管理器实际用的命令行：`cua-driver mcp --socket <drivers>/run/cua-driver.sock`，
     /// daemon 是 drivers 下核对过的包内 CuaDriver.app，同一个 socket。
+    #[cfg(unix)] // 路径按 Unix 写（daemon 只用于 macOS）
     #[test]
     fn mac_driver_command_line_uses_private_socket() {
         let m = parse_drivers(DRIVERS_TOML).unwrap();
