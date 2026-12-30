@@ -1,5 +1,8 @@
 //! 审计（R14-18）：每个到达 `/mcp` 的请求记一行 JSON 到 `audit/YYYY-MM-DD.jsonl`（本机时区）。
 //! 写失败不阻断请求，只记日志。
+//!
+//! 当天文件写到 [`DAILY_CAP_BYTES`] 后不再逐条记录，只在文件末尾保留一行
+//! `result=audit_capped`「已达上限，丢弃 N 行」，N 随丢弃就地更新；次日换新文件后恢复（#1990，R14-18 的例外）。
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,12 @@ pub const RECENT_SCAN_BYTES_PER_FILE: u64 = 8 * 1024 * 1024;
 pub const RECENT_SCAN_BYTES_TOTAL: u64 = 64 * 1024 * 1024;
 /// 读审计时跳过超过这个长度的行（旧版本可能写过超长行）。
 const MAX_READ_LINE_BYTES: usize = 64 * 1024;
+/// 当天审计文件的大小上限（字节，200 MB）。达到后只保留一行「已达上限，丢弃 N 行」（#1990）。
+pub const DAILY_CAP_BYTES: u64 = 200 * 1024 * 1024;
+/// 「已达上限」那一行的审计结果。
+pub const RESULT_CAPPED: &str = "audit_capped";
+/// 「已达上限」那一行补空格到这个固定长度（不含换行），N 变大时原地覆盖，不用截断文件。
+const CAP_LINE_WIDTH: usize = 384;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AuditRecord {
@@ -35,6 +44,9 @@ pub struct AuditRecord {
     /// 返回内容的大小（字节）。截图等不存原图，只记大小。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_bytes: Option<u64>,
+    /// 只有「已达上限」那一行（`result=audit_capped`）有：当天已丢弃的行数（#1990）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<u64>,
 }
 
 /// 截断参数：字符串 > 200 字截成前 200 字并加 `…(原长 N)`；
@@ -143,15 +155,34 @@ pub fn base64_decoded_len(s: &str) -> usize {
 pub struct Audit {
     dir: PathBuf,
     retention_days: AtomicU32,
-    lock: Mutex<()>,
+    day_cap: u64,
+    /// 写入锁，同时记着当天文件的大小和丢弃情况。
+    cap: Mutex<CapState>,
+}
+
+/// 当天文件的写入状态（换日或启动后第一次写时从文件读出）。
+#[derive(Default)]
+struct CapState {
+    date: Option<NaiveDate>,
+    size: u64,
+    dropped: u64,
+    /// 「已达上限」那一行在文件里的起始位置；`None` = 还没达到上限。
+    capped_at: Option<u64>,
+    capped_time: String,
 }
 
 impl Audit {
     pub fn new(dir: impl Into<PathBuf>, retention_days: u32) -> Self {
+        Self::with_day_cap(dir, retention_days, DAILY_CAP_BYTES)
+    }
+
+    /// 同 [`Audit::new`]，当天文件上限改为 `day_cap` 字节（测试用）。
+    pub fn with_day_cap(dir: impl Into<PathBuf>, retention_days: u32, day_cap: u64) -> Self {
         Self {
             dir: dir.into(),
             retention_days: AtomicU32::new(retention_days),
-            lock: Mutex::new(()),
+            day_cap,
+            cap: Mutex::new(CapState::default()),
         }
     }
 
@@ -171,24 +202,44 @@ impl Audit {
         self.dir.join(format!("{}.jsonl", date.format("%Y-%m-%d")))
     }
 
-    /// 写一行；失败只记日志，返回是否写成功。
+    /// 写一行；失败只记日志，返回是否写成功。当天文件已达上限时不写这一行，只更新「已达上限，丢弃 N 行」，返回 false。
     pub fn write(&self, rec: &AuditRecord) -> bool {
         let rec = &rec.clone().bounded();
         let date = DateTime::parse_from_rfc3339(&rec.time)
             .map(|t| t.with_timezone(&Local).date_naive())
             .unwrap_or_else(|_| Local::now().date_naive());
         let path = self.file_for(date);
-        let res = (|| -> std::io::Result<()> {
+        let mut st = self.cap.lock().unwrap_or_else(|e| e.into_inner());
+        let res = (|| -> std::io::Result<bool> {
             let mut line = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
             line.push(b'\n');
-            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::create_dir_all(&self.dir)?;
-            let mut f = crate::paths::open_private_append(&path)?;
-            f.write_all(&line)
+            if st.date != Some(date) {
+                *st = load_cap_state(&path, date)?;
+            }
+            if st.capped_at.is_none() && st.size + line.len() as u64 <= self.day_cap {
+                let mut f = crate::paths::open_private_append(&path)?;
+                f.write_all(&line)?;
+                st.size += line.len() as u64;
+                return Ok(true);
+            }
+            if st.dropped == 0 {
+                st.capped_time = rec.time.clone();
+                crate::log_warn!(
+                    "当天审计文件已达上限 {} 字节，之后的请求不再逐条记录：{}",
+                    self.day_cap,
+                    path.display()
+                );
+            }
+            st.dropped += 1;
+            write_cap_line(&path, &mut st, self.day_cap)?;
+            Ok(false)
         })();
         match res {
-            Ok(()) => true,
+            Ok(written) => written,
             Err(e) => {
+                // 下次重新从文件读大小，免得记错
+                st.date = None;
                 crate::log_warn!("写审计失败（不影响请求）：{}：{e}", path.display());
                 false
             }
@@ -254,6 +305,91 @@ impl Audit {
         }
         out
     }
+}
+
+/// 「已达上限」那一行的内容。
+fn cap_record(st: &CapState, day_cap: u64) -> AuditRecord {
+    AuditRecord {
+        time: st.capped_time.clone(),
+        ip: String::new(),
+        token: String::new(),
+        method: String::new(),
+        tool: String::new(),
+        args: Value::String(format!(
+            "已达上限（当天审计 {}），丢弃 {} 行",
+            cap_text(day_cap),
+            st.dropped
+        )),
+        result: RESULT_CAPPED.into(),
+        duration_ms: 0,
+        result_bytes: None,
+        dropped: Some(st.dropped),
+    }
+}
+
+/// 上限的显示：整 MB 写「200 MB」，否则写字节数。
+fn cap_text(day_cap: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if day_cap >= MB && day_cap.is_multiple_of(MB) {
+        format!("{} MB", day_cap / MB)
+    } else {
+        format!("{day_cap} 字节")
+    }
+}
+
+/// 写或原地更新「已达上限」那一行（补空格到固定长度，N 变大不用截断文件）。
+fn write_cap_line(path: &Path, st: &mut CapState, day_cap: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut line = serde_json::to_vec(&cap_record(st, day_cap)).map_err(std::io::Error::other)?;
+    if line.len() < CAP_LINE_WIDTH {
+        line.resize(CAP_LINE_WIDTH, b' ');
+    }
+    line.push(b'\n');
+    match st.capped_at {
+        Some(at) => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true);
+            let mut f = opts.open(path)?;
+            f.seek(SeekFrom::Start(at))?;
+            f.write_all(&line)?;
+            st.size = st.size.max(at + line.len() as u64);
+        }
+        None => {
+            let mut f = crate::paths::open_private_append(path)?;
+            f.write_all(&line)?;
+            st.capped_at = Some(st.size);
+            st.size += line.len() as u64;
+        }
+    }
+    Ok(())
+}
+
+/// 换日或启动后第一次写：读当天文件的大小；文件末行是「已达上限」时接着它的计数。
+fn load_cap_state(path: &Path, date: NaiveDate) -> std::io::Result<CapState> {
+    let mut st = CapState {
+        date: Some(date),
+        ..Default::default()
+    };
+    let size = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(st),
+        Err(e) => return Err(e),
+    };
+    st.size = size;
+    let (tail, _) = read_tail(path, (CAP_LINE_WIDTH as u64 + 1) * 2)?;
+    let body = tail.strip_suffix(b"\n").unwrap_or(&tail);
+    let last = match body.iter().rposition(|&b| b == b'\n') {
+        Some(i) => &body[i + 1..],
+        None => body,
+    };
+    if let Ok(r) = serde_json::from_slice::<AuditRecord>(last) {
+        if r.result == RESULT_CAPPED && tail.ends_with(b"\n") {
+            st.dropped = r.dropped.unwrap_or(0);
+            st.capped_time = r.time;
+            st.capped_at = Some(size - last.len() as u64 - 1);
+        }
+    }
+    Ok(st)
 }
 
 /// 读文件最后 `max` 字节（从完整的一行开始）。返回（内容，文件原大小）。
@@ -439,6 +575,7 @@ mod tests {
             result: "ok".into(),
             duration_ms: 1,
             result_bytes: None,
+            dropped: None,
         }
     }
 
@@ -623,5 +760,95 @@ mod tests {
     fn midnight_delay_positive() {
         let d = until_next_midnight(Local::now());
         assert!(d.as_secs() <= 25 * 3600 && d.as_millis() >= 1000);
+    }
+
+    /// #1990：当天文件到上限后只留一行「已达上限，丢弃 N 行」，N 原地更新；重启接着计数；次日恢复。
+    #[test]
+    fn daily_cap_keeps_one_summary_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 2000u64;
+        let a = Audit::with_day_cap(dir.path(), 30, cap);
+        let t = |s: u32| format!("2026-12-30T10:00:{:02}+00:00", s % 60);
+        let mut written = 0;
+        for i in 0..40 {
+            if a.write(&rec(&t(i), "192.0.2.7", "", "desktop_click")) {
+                written += 1;
+            }
+        }
+        assert!(written > 0 && written < 40, "{written}");
+        let date = DateTime::parse_from_rfc3339(&t(0))
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
+        let path = a.file_for(date);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), written + 1);
+        // 正常行合计不超过上限
+        let normal: usize = lines[..written].iter().map(|l| l.len() + 1).sum();
+        assert!(normal as u64 <= cap, "{normal}");
+        let last: AuditRecord = serde_json::from_str(lines[written]).unwrap();
+        assert_eq!(last.result, RESULT_CAPPED);
+        assert_eq!(last.dropped, Some(40 - written as u64));
+        assert_eq!(
+            last.args,
+            json!(format!(
+                "已达上限（当天审计 2000 字节），丢弃 {} 行",
+                40 - written
+            ))
+        );
+        assert_eq!(last.time, t(written as u32));
+        assert_eq!(lines[written].len(), CAP_LINE_WIDTH);
+        // 设置页列表：最新一条就是「已达上限」
+        let recent = a.recent(&AuditFilter::default(), 5);
+        assert_eq!(recent[0]["result"], RESULT_CAPPED);
+
+        // 重启（新实例）同一天：接着原来的计数改同一行，不新增行
+        let b = Audit::with_day_cap(dir.path(), 30, cap);
+        assert!(!b.write(&rec(&t(50), "192.0.2.8", "", "x")));
+        assert!(!b.write(&rec(&t(51), "192.0.2.8", "", "x")));
+        let text2 = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text2.lines().count(), written + 1);
+        assert_eq!(text2.len(), text.len());
+        let last: AuditRecord = serde_json::from_str(text2.lines().last().unwrap()).unwrap();
+        assert_eq!(last.dropped, Some(42 - written as u64));
+        assert_eq!(last.time, t(written as u32));
+
+        // 次日换新文件，恢复逐条记录
+        assert!(b.write(&rec("2026-12-31T12:00:00+00:00", "192.0.2.8", "", "x")));
+        let next = a.file_for(
+            DateTime::parse_from_rfc3339("2026-12-31T12:00:00+00:00")
+                .unwrap()
+                .with_timezone(&Local)
+                .date_naive(),
+        );
+        let t3 = std::fs::read_to_string(next).unwrap();
+        assert_eq!(t3.lines().count(), 1);
+        assert!(!t3.contains(RESULT_CAPPED));
+    }
+
+    /// 旧文件已经超过上限（升级前写的）：第一次写就追加「已达上限」行，之后原地更新。
+    #[test]
+    fn daily_cap_existing_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Audit::with_day_cap(dir.path(), 30, 100);
+        let time = "2026-12-30T10:00:00+00:00";
+        let date = DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive();
+        let path = a.file_for(date);
+        let old = serde_json::to_string(&rec(time, "192.0.2.1", "", "old")).unwrap() + "\n";
+        std::fs::write(&path, old.repeat(3)).unwrap();
+        for _ in 0..3 {
+            assert!(!a.write(&rec(time, "192.0.2.2", "", "new")));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        let last: AuditRecord = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(last.dropped, Some(3));
+        assert!(!text.contains("\"new\""));
+        assert_eq!(cap_text(DAILY_CAP_BYTES), "200 MB");
     }
 }
