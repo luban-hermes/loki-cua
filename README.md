@@ -48,6 +48,7 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
   用户填的 PyPI 镜像或被劫持的代理返回了不一样的文件时，安装失败，已装的部分整个删掉（不留半装的环境），驱动进入可重试的 `download_failed`，
   错误写明是哪个包以及清单和实际文件的哈希前几位（如「哈希与插件内置锁定清单不符的包：pywin32==312（清单 sha256:1a2b3c4d5e6f…，实际 sha256:0f9e8d7c6b5a…）」）；换镜像或代理后在设置页重试即可。依赖被 PyPI yank 后照样按清单装同一版本。
 - 停止插件时 uv 和它拉起的 Python 等子进程一起结束（Job Object），不会留下半装的进程。
+- 启动 windows-mcp 时不继承用户环境里的 `PYTHONHOME`、`PYTHONPATH`，并设 `PYTHONNOUSERSITE=1`（不加载用户目录的 site-packages），免得全局 Python 设置（部分 GIS、科研软件会设）让驱动起不来。
 - 下载代理（见下文）同样传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），PyPI 下载也走它；GitHub 镜像前缀同时用于 uv 本身和 Python 的下载（`UV_PYTHON_INSTALL_MIRROR`）。
 - 插件要在**已登录的桌面会话**里运行。以服务或 SYSTEM 计划任务方式运行时进程在 session 0，没有桌面，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
 - **以管理员身份运行的窗口操作不了**：插件和驱动以普通权限运行，Windows 不允许普通权限的程序操作管理员窗口（UIPI，系统限制）。插件不会提权。
@@ -59,7 +60,8 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
 - Cua Driver 在 macOS 上分两层：`cua-driver mcp` 只是代理，干活的是 daemon。插件自己拉起**包内**（核对过的）`CuaDriver.app` 的 daemon：
   `open -n -g <drivers/…/CuaDriver.app> --args serve --socket <私有 socket> --pid-file <私有 pid 文件>`，驱动命令是 `cua-driver mcp --socket <同一 socket>`。
   socket、pid 文件、daemon 输出在数据目录的 `drivers/run/` 下。启动前核对 socket 上的 daemon 是插件这份（进程的可执行文件就是包内的 `cua-driver`），不是就先停掉再拉起。
-  插件停止、驱动重启时用 `cua-driver stop --socket …` 结束 daemon，不行按 pid 结束。
+  插件停止、驱动重启时用 `cua-driver stop --socket … --expected-pid <pid>`（只停插件那份）结束 daemon，不行按 pid 结束（每次发信号前都再核对进程归属）。
+  拉起 daemon、等它就绪的途中（首次下载完、首次授权时可能要十几秒）停止插件，也会等 daemon 出现后把它停掉，停止后不残留。
 - 不用、也不影响用户自己装的 Cua Driver（`/Applications/CuaDriver.app`、上游默认 socket）：两者互不相干，插件始终只用自己核对过的 0.89.0。
 - Cua Driver 需要「辅助功能」和「屏幕录制」两项授权。设置页「macOS 授权」一节显示两项状态（问驱动自己的只读工具 `check_permissions`，不弹窗），
   并有按钮打开「系统设置 › 隐私与安全性」的对应面板。daemon 经 LaunchServices 以 `CuaDriver.app` 的身份运行，授权对象是 **CuaDriver**（`com.trycua.driver`）；
@@ -162,6 +164,7 @@ Windows 上为 Windows-MCP 的 `Snapshot`、`Screenshot`、`Click`、`Type`、`A
 - **不用代理**。
 - 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前（Windows 上也用于 uv 下载 Python：`UV_PYTHON_INSTALL_MIRROR`）。
 - 可选 **PyPI 镜像**（只用于 Windows 上 uv 安装 windows-mcp），要以 `https://` 开头；空 = 官方 PyPI，填了以 `UV_DEFAULT_INDEX` 传给 uv。
+  **不支持带账号的地址**（`https://user:token@…`，返回 422「不支持带账号的 PyPI 镜像地址」，配置文件里手写的也不认）：私有索引请用不带账号就能访问的地址，或经本机代理（如本机上转发并附加凭据的代理）访问。
 - 下载大小有上限：`drivers.toml` 里每个驱动写了下载包的 `size`（Windows 上 uv 的 zip 也有），已下载的字节数超过它就立刻中止并删掉临时文件（没写的按 512 MB），不等下完再核对 SHA-256。uv 自己下载的 Python 由 uv 按其内置哈希核对，PyPI 包按插件内置的锁定清单核对（见 Windows 一节）。
 
 ## 开发 / Development

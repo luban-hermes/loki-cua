@@ -180,6 +180,19 @@ mod tests {
         assert!(c.tokens.is_empty());
     }
 
+    /// R2-S2：手改配置文件写进带账号的 PyPI 镜像同样不认。
+    #[test]
+    fn pypi_mirror_with_userinfo_rejected() {
+        let e = Config::parse("[proxy]\npypi_mirror = \"https://u:t@192.0.2.10/simple\"\n")
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("不支持带账号的 PyPI 镜像地址"),
+            "{e}"
+        );
+        let c = Config::parse("[proxy]\npypi_mirror = \"https://192.0.2.10/simple\"\n").unwrap();
+        assert_eq!(c.proxy.pypi_mirror, "https://192.0.2.10/simple");
+    }
+
     #[test]
     fn roundtrip_with_tokens_table() {
         let dir = tempfile::tempdir().unwrap();

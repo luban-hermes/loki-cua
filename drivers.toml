@@ -66,7 +66,7 @@ bin = "cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app/Contents/MacOS/cua-dr
 args = ["mcp", "--socket", "{socket}"]
 
 # 插件自己用 `open -n -g <包内 CuaDriver.app> --args <args>` 拉起 daemon（授权记在 com.trycua.driver 上），
-# 插件停止、驱动重启时 `cua-driver stop --socket {socket}`，不行按 pid 结束。
+# 插件停止、驱动重启时 `cua-driver stop --socket {socket} --expected-pid <pid>`，不行按 pid 结束。
 [macos-arm64.daemon]
 app = "cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app"
 args = ["serve", "--socket", "{socket}", "--pid-file", "{pid_file}"]

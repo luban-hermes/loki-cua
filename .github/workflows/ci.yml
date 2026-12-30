@@ -78,7 +78,7 @@ jobs:
           name: loki-cua-${{ matrix.platform }}-${{ github.sha }}
           path: target/release/loki-cua${{ matrix.platform == 'windows-x64' && '.exe' || '' }}
           retention-days: 7
-      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 安装途中停止不残留进程、再启动从零按锁定清单装完
+      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、到 ready、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 确认进入 uv 安装后停止不残留进程、再启动从零按锁定清单装完
         if: matrix.platform != 'linux-x64'
         shell: bash
         run: |
@@ -95,6 +95,8 @@ jobs:
           echo "$H" | grep -Eq '"driver_state":"(downloading|ready|error)"'
           test -f "$D/runtime.json"
           st() { curl -s -H 'x-loki-cua: 1' http://127.0.0.1:18799/api/settings/state; }
+          # 公开日志里只打驱动状态（整份状态里有待领取令牌、runner 地址）
+          drv() { echo "$1" | jq -c .driver; }
           # 「本版本尚未接入」类的回归不能算过
           fail() { echo "::error::$*"; exit 1; }
           S=$(st); echo "$S" | grep -q '"driver":{'
@@ -103,18 +105,23 @@ jobs:
           if [ "$EXP" = cua-driver ]; then
             # 包只有 11 MB：等下载、核对、解压完（状态离开 downloading，或 ready / error）
             for i in $(seq 1 180); do S=$(st); echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
-            echo "$S"
+            drv "$S"
             if echo "$S" | grep -Eq '"reason_code":"(not_supported|download_failed)"'; then fail "macOS 驱动没下载好"; fi
+            # daemon 起不来（error / driver_unavailable）不能算过：必须到 ready
+            echo "$S" | jq -e '.driver.state == "ready"' > /dev/null || fail "macOS 驱动没有到 ready"
             CD="$D/drivers/cua-driver/0.89.0/cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app/Contents/MacOS/cua-driver"
             test -x "$CD"
             CUA_DRIVER_RS_TELEMETRY_ENABLED=false "$CD" --version | tee "$D/version.txt"
             grep -q '0\.89\.0' "$D/version.txt"
             DPID=$(cat "$D/drivers/run/cua-driver.pid" 2>/dev/null || true)
             echo "daemon pid: ${DPID:-无}"
+            [ -n "$DPID" ] || fail "ready 了却没有 daemon 的 pid 文件"
           else
             # Windows：等进入 uv 安装（uv 已下载核对、正在装 Python / windows-mcp）再停止，验证停止时 uv 及其子进程一起结束
             for i in $(seq 1 180); do S=$(st); echo "$S" | grep -q '正在用 uv' && break; echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
-            echo "$S" | grep -o '"detail":"[^"]*"' | head -1
+            drv "$S"
+            # 停止前必须确实在 uv 安装中（detail 含「正在用 uv」；jq 里用 \u 转义，避开 Windows 命令行编码）
+            echo "$S" | jq -e '.driver.state == "downloading" and (.driver.detail | contains("\u6b63\u5728\u7528 uv"))' > /dev/null || fail "停止前没有进入 uv 安装（正在用 uv）"
           fi
           curl -s -X POST http://127.0.0.1:18799/shutdown
           wait $PID; echo "exit=$?"
@@ -125,7 +132,7 @@ jobs:
             # M1：不能去拉 /Applications/CuaDriver.app（上游不带 --socket 时的行为）
             if cat "$D/out.txt" "$D"/loki-cua.log* "$D/drivers/run/"*.log 2>/dev/null | grep -F -e 'launching `/Applications/' -e 'auto-launching the installed'; then fail "拉起了 /Applications 下的 CuaDriver.app"; fi
             # 停止后插件私有的 daemon 不残留
-            if [ -n "$DPID" ]; then sleep 1; if kill -0 "$DPID" 2>/dev/null; then fail "daemon $DPID 停止后仍在运行"; fi; fi
+            sleep 1; if kill -0 "$DPID" 2>/dev/null; then fail "daemon $DPID 停止后仍在运行"; fi
             test ! -f "$D/drivers/run/cua-driver.pid"
           else
             # 停止后数据目录下的程序（uv、Python、windows-mcp）都没有在运行
@@ -141,7 +148,7 @@ jobs:
             PID=$!
             for i in $(seq 1 30); do curl -s http://127.0.0.1:18799/healthz > /dev/null && break; sleep 1; done
             for i in $(seq 1 900); do S=$(st); echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
-            echo "$S"
+            drv "$S"
             curl -s -X POST http://127.0.0.1:18799/shutdown
             wait $PID; echo "exit=$?"
             echo "--- out2.txt"; cat "$D/out2.txt"
