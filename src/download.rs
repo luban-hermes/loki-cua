@@ -15,6 +15,18 @@ pub fn validate_mirror(m: &str) -> Result<(), String> {
     Err("GitHub 下载镜像前缀要以 https:// 开头，如 https://ghfast.top/".into())
 }
 
+/// PyPI 镜像（简单索引地址）：要以 https:// 开头、不能有空白。
+pub fn validate_pypi_mirror(m: &str) -> Result<(), String> {
+    let m = m.trim();
+    if m.starts_with("https://")
+        && m.len() > "https://".len()
+        && !m.chars().any(|c| c.is_whitespace())
+    {
+        return Ok(());
+    }
+    Err("PyPI 镜像要以 https:// 开头，如 https://pypi.tuna.tsinghua.edu.cn/simple".into())
+}
+
 /// 只给 `https://github.com/` 的下载地址加镜像前缀。
 pub fn apply_mirror(url: &str, mirror: &str) -> String {
     let m = mirror.trim();

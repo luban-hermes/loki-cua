@@ -66,6 +66,9 @@ pub struct Permissions {
     /// 驱动报告的授权归属：`driver-daemon`（记在 CuaDriver 上）、`caller`（记在启动它的程序上）等
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<String>,
+    /// 授权要给谁（按 `attribution`）：`CuaDriver` 或「启动插件的程序（…）」；读不到时为空
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub grant_target: String,
     pub detail: String,
 }
 
@@ -89,6 +92,7 @@ pub fn parse_permissions(resp: &Value) -> Permissions {
         accessibility: s["accessibility"].as_bool(),
         screen_recording: s["screen_recording"].as_bool(),
         attribution: s["source"]["attribution"].as_str().map(str::to_string),
+        grant_target: grant_target(&s["source"]),
         detail: String::new(),
     };
     let detail = match (p.accessibility, p.screen_recording) {
@@ -96,7 +100,7 @@ pub fn parse_permissions(resp: &Value) -> Permissions {
         (None, _) | (_, None) => "驱动没有返回授权状态".to_string(),
         _ => format!(
             "在「系统设置 › 隐私与安全性」里给 {} 打开缺少的授权，然后重启插件",
-            grant_target(&s["source"])
+            p.grant_target
         ),
     };
     Permissions { detail, ..p }
@@ -562,6 +566,9 @@ mod tests {
             "{d}"
         );
         assert!(!d.contains("CuaDriver"), "{d}");
+        let p = parse_permissions(&json!({"result":{"structuredContent":{
+            "accessibility": true, "screen_recording": true, "source": {"attribution":"caller"}}}}));
+        assert_eq!(p.grant_target, "启动插件的程序");
         let d = ask(json!({"attribution":"host"}));
         assert!(
             d.contains("给 启动插件的程序 打开") || d.contains("给启动插件的程序"),

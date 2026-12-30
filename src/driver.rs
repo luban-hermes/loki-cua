@@ -730,6 +730,7 @@ impl DriverManager {
             spec,
             &eff,
             &proxy_cfg.github_mirror,
+            &proxy_cfg.pypi_mirror,
             &hooks,
         )
     }

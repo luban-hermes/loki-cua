@@ -72,7 +72,7 @@
     </div>
     <div class="row"><button id="btnPermRefresh">刷新授权状态</button><span id="permMsg"></span></div>
     <p class="note" id="permDetail"></p>
-    <p class="note">Cua Driver 需要这两项授权才能操作和截取桌面。在「系统设置 › 隐私与安全性」里给 <b>CuaDriver</b> 打开「辅助功能」和「屏幕录制」，然后重启插件（点右上角「停止并断开所有连接」，再在 Loki 里启动）。</p>
+    <p class="note">Cua Driver 需要这两项授权才能操作和截取桌面。在「系统设置 › 隐私与安全性」里给 <b id="permWho">CuaDriver</b> 打开「辅助功能」和「屏幕录制」，然后重启插件（点右上角「停止并断开所有连接」，再在 Loki 里启动）。</p>
   </section>
 
   <section id="secTokens">
@@ -114,6 +114,7 @@
     <div class="row"><span class="muted">识别到 / 当前使用：</span><span id="proxyDetected">—</span></div>
     <div class="row"><label>手动代理地址 <input type="text" id="proxyUrl" size="40" placeholder="http://user:pass@192.0.2.1:8080 或 socks5://192.0.2.1:1080"></label></div>
     <div class="row"><label>GitHub 下载镜像前缀（可选） <input type="text" id="proxyMirror" size="30" placeholder="https://ghfast.top/"></label></div>
+    <div class="row"><label>PyPI 镜像（可选，Windows 安装驱动用；空 = 官方 PyPI） <input type="text" id="proxyPypi" size="40" placeholder="https://pypi.tuna.tsinghua.edu.cn/simple"></label></div>
     <div class="row"><button class="primary" id="btnProxy">保存代理设置</button><span id="proxyMsg"></span></div>
   </section>
 
@@ -176,6 +177,7 @@ async function loadPerm() {
   $("permAx").innerHTML = permBadge(p.accessibility);
   $("permSr").innerHTML = permBadge(p.screen_recording);
   $("permDetail").textContent = p.detail || "";
+  $("permWho").textContent = p.grant_target || "CuaDriver";
 }
 async function openPane(pane) { try { await api("POST", "/api/settings/permissions/open", { pane }); flash($("permMsg"), "已打开系统设置", true); } catch (e) { flash($("permMsg"), e.message, false); } }
 $("btnPermAx").onclick = () => openPane("accessibility");
@@ -231,7 +233,7 @@ async function load() {
   if (!dirty.listen) { $("listenAddr").value = s.config_listen.addr; $("listenPort").value = s.config_listen.port; }
   if (!dirty.proxy) {
     document.querySelectorAll("input[name=pmode]").forEach(r => r.checked = (r.value === s.proxy.mode));
-    $("proxyUrl").value = s.proxy.manual_url; $("proxyMirror").value = s.proxy.github_mirror;
+    $("proxyUrl").value = s.proxy.manual_url; $("proxyMirror").value = s.proxy.github_mirror; $("proxyPypi").value = s.proxy.pypi_mirror || "";
   }
   const det = s.proxy.detected;
   $("proxyDetected").textContent = det.source + (det.url ? "：" + det.url : "");
@@ -246,7 +248,7 @@ async function loadAudit() {
 
 $("allowText").oninput = () => dirty.allow = true;
 ["listenAddr", "listenPort"].forEach(id => $(id).oninput = () => dirty.listen = true);
-["proxyUrl", "proxyMirror"].forEach(id => $(id).oninput = () => dirty.proxy = true);
+["proxyUrl", "proxyMirror", "proxyPypi"].forEach(id => $(id).oninput = () => dirty.proxy = true);
 document.querySelectorAll("input[name=pmode]").forEach(r => r.onchange = () => dirty.proxy = true);
 $("retention").oninput = () => dirty.retention = true;
 
@@ -263,7 +265,7 @@ $("btnListen").onclick = async () => {
 };
 $("btnProxy").onclick = async () => {
   const m = document.querySelector("input[name=pmode]:checked");
-  try { await api("PUT", "/api/settings/proxy", { mode: m ? m.value : "system", manual_url: $("proxyUrl").value.trim(), github_mirror: $("proxyMirror").value.trim() }); dirty.proxy = false; flash($("proxyMsg"), "已保存", true); load(); } catch (e) { flash($("proxyMsg"), e.message, false); }
+  try { await api("PUT", "/api/settings/proxy", { mode: m ? m.value : "system", manual_url: $("proxyUrl").value.trim(), github_mirror: $("proxyMirror").value.trim(), pypi_mirror: $("proxyPypi").value.trim() }); dirty.proxy = false; flash($("proxyMsg"), "已保存", true); load(); } catch (e) { flash($("proxyMsg"), e.message, false); }
 };
 $("btnRetention").onclick = async () => {
   try { await api("PUT", "/api/settings/audit-retention", { days: parseInt($("retention").value, 10) || 0 }); dirty.retention = false; flash($("retMsg"), "已保存", true); } catch (e) { flash($("retMsg"), e.message, false); }

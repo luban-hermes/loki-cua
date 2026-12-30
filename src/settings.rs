@@ -219,6 +219,7 @@ async fn state(State(st): State<Arc<AppState>>) -> Json<Value> {
             "mode": cfg.proxy.mode,
             "manual_url": crate::proxy::mask_url(&cfg.proxy.manual_url),
             "github_mirror": cfg.proxy.github_mirror,
+            "pypi_mirror": cfg.proxy.pypi_mirror,
             "detected": detected,
         },
         "started_at": st.started_at,
@@ -395,6 +396,8 @@ struct ProxyBody {
     manual_url: Option<String>,
     #[serde(default)]
     github_mirror: String,
+    #[serde(default)]
+    pypi_mirror: String,
 }
 
 async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) -> Response {
@@ -419,10 +422,17 @@ async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) ->
             return bad("invalid_mirror", m);
         }
     }
+    let pypi = b.pypi_mirror.trim().to_string();
+    if !pypi.is_empty() {
+        if let Err(m) = crate::download::validate_pypi_mirror(&pypi) {
+            return bad("invalid_pypi_mirror", m);
+        }
+    }
     let p = ProxyConfig {
         mode: b.mode,
         manual_url,
         github_mirror: mirror,
+        pypi_mirror: pypi,
     };
     match st.update_config(|c| {
         c.proxy = p.clone();

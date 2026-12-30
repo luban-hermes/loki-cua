@@ -25,7 +25,7 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
 |---|---|---|---|
 | Linux（Ubuntu 24.04+，X11 / Wayland，x86_64） | [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) v1.4.1，`agent-desktop mcp` | Apache-2.0 |
 | Windows 10 1809+ / Server 2019+（x64） | [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1（经 [uv](https://github.com/astral-sh/uv) 0.14.0 安装，Python 3.14），`windows-mcp serve --transport stdio` | MIT（uv：MIT OR Apache-2.0） |
-| macOS 13+（Apple Silicon） | [trycua/cua](https://github.com/trycua/cua) 的 Cua Driver 0.89.0（只装核心 `CuaDriver.app`），`cua-driver mcp` | MIT |
+| macOS 13+（Apple Silicon） | [trycua/cua](https://github.com/trycua/cua) 的 Cua Driver 0.89.0（只装核心 `CuaDriver.app`），插件拉起包内 daemon，`cua-driver mcp --socket <私有 socket>` | MIT |
 
 - 首次 `serve` 时下载驱动到数据目录的 `drivers/`，核对 SHA-256，不一致就删掉并报错。
 - 多个远程连接同时调用 `tools/call` 时按到达顺序排队、一次只执行一个（桌面只有一套鼠标键盘）；排队超过 120 秒返回 `queue_timeout`（HTTP 503）。
@@ -40,16 +40,26 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
   Python 3.14 由 uv 下载管理，首次约百 MB，慢网要几分钟，期间 `driver_state` 为 `downloading`，设置页显示当前步骤和 uv 的输出。
 - uv、windows-mcp、Python、uv 缓存全部装在数据目录的 `drivers/` 下（`UV_TOOL_DIR`、`UV_TOOL_BIN_DIR`、`UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR`），
   不改 PATH、不写注册表、不读用户的 uv 配置，不影响这台电脑上已有的 Python / uv。依赖只取 `drivers.toml` 里 `exclude_newer` 以前发布的版本，每次装出来一样。
+- 不继承用户环境里的 `UV_*`（如 `UV_INDEX_URL`、`UV_DEFAULT_INDEX`、`UV_OFFLINE`）和 `NO_PROXY` / `no_proxy`：启动 uv 前全部清掉，只留插件自己设的。
+- 可选 **PyPI 镜像**（设置页「下载代理」一节，如 `https://pypi.tuna.tsinghua.edu.cn/simple`）：填了就以 `UV_DEFAULT_INDEX` 传给 uv，不填用官方 PyPI。国内网络通常需要填。
+- 依赖完整性靠版本号 + `exclude_newer` + PyPI 哈希（uv 按索引给出的哈希核对），插件内置哈希锁见后续版本。
+- 停止插件时 uv 和它拉起的 Python 等子进程一起结束（Job Object），不会留下半装的进程。
 - 下载代理（见下文）同样传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），PyPI 下载也走它；GitHub 镜像前缀同时用于 uv 本身和 Python 的下载（`UV_PYTHON_INSTALL_MIRROR`）。
 - 插件要在**已登录的桌面会话**里运行。以服务或 SYSTEM 计划任务方式运行时进程在 session 0，没有桌面，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
 - **以管理员身份运行的窗口操作不了**：插件和驱动以普通权限运行，Windows 不允许普通权限的程序操作管理员窗口（UIPI，系统限制）。插件不会提权。
 
 ### macOS
 
-- 下载 Cua Driver 的核心包（`cua-driver-rs-0.89.0-darwin-arm64-cli.tar.gz`，内含上游签名公证的 `CuaDriver.app`），核对 SHA-256 后运行包内的 `cua-driver mcp`。
+- 下载 Cua Driver 的核心包（`cua-driver-rs-0.89.0-darwin-arm64-cli.tar.gz`，内含上游签名公证的 `CuaDriver.app`），核对 SHA-256，解到数据目录的 `drivers/` 下。
   不装可选的视觉扩展 `cua-perception`、`cua-som`（AGPL）。
+- Cua Driver 在 macOS 上分两层：`cua-driver mcp` 只是代理，干活的是 daemon。插件自己拉起**包内**（核对过的）`CuaDriver.app` 的 daemon：
+  `open -n -g <drivers/…/CuaDriver.app> --args serve --socket <私有 socket> --pid-file <私有 pid 文件>`，驱动命令是 `cua-driver mcp --socket <同一 socket>`。
+  socket、pid 文件、daemon 输出在数据目录的 `drivers/run/` 下。启动前核对 socket 上的 daemon 是插件这份（进程的可执行文件就是包内的 `cua-driver`），不是就先停掉再拉起。
+  插件停止、驱动重启时用 `cua-driver stop --socket …` 结束 daemon，不行按 pid 结束。
+- 不用、也不影响用户自己装的 Cua Driver（`/Applications/CuaDriver.app`、上游默认 socket）：两者互不相干，插件始终只用自己核对过的 0.89.0。
 - Cua Driver 需要「辅助功能」和「屏幕录制」两项授权。设置页「macOS 授权」一节显示两项状态（问驱动自己的只读工具 `check_permissions`，不弹窗），
-  并有按钮打开「系统设置 › 隐私与安全性」的对应面板。授权对象是 **CuaDriver**；改了授权后要重启插件。
+  并有按钮打开「系统设置 › 隐私与安全性」的对应面板。daemon 经 LaunchServices 以 `CuaDriver.app` 的身份运行，授权对象是 **CuaDriver**（`com.trycua.driver`）；
+  设置页按驱动报告的归属（`source.attribution`）显示授权对象，万一报告的是启动插件的程序也会照实写。改了授权后要重启插件。
 - 暂不做代码签名（插件本身）；macOS 上尚未做实机验收。
 
 ### 已知限制 / Known limitations
@@ -147,6 +157,7 @@ Windows 上为 Windows-MCP 的 `Snapshot`、`Screenshot`、`Click`、`Type`、`A
 - 环境变量方式不处理 `NO_PROXY`（只用来下载 GitHub 上的驱动）。
 - **不用代理**。
 - 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前（Windows 上也用于 uv 下载 Python：`UV_PYTHON_INSTALL_MIRROR`）。
+- 可选 **PyPI 镜像**（只用于 Windows 上 uv 安装 windows-mcp），要以 `https://` 开头；空 = 官方 PyPI，填了以 `UV_DEFAULT_INDEX` 传给 uv。
 - 下载大小有上限：`drivers.toml` 里每个驱动写了下载包的 `size`（Windows 上 uv 的 zip 也有），已下载的字节数超过它就立刻中止并删掉临时文件（没写的按 512 MB），不等下完再核对 SHA-256。uv 自己下载的 Python 和 PyPI 包由 uv 按其索引的哈希核对。
 
 ## 开发 / Development

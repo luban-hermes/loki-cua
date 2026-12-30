@@ -123,10 +123,12 @@ pub fn inherited_to_clear(inherited: &[String]) -> Vec<String> {
 /// 给 uv 子进程的环境变量：`None` 表示删掉。**先删后设**（Windows 环境变量名不分大小写，
 /// 先设 `HTTPS_PROXY` 再删 `https_proxy` 会把刚设的也删掉），调用方按顺序应用。
 /// `inherited` 是插件进程当前环境变量的名字：其中的 `UV_*`、`NO_PROXY` 全部删掉，只留插件自己设的。
+/// `pypi_mirror` 非空时以 `UV_DEFAULT_INDEX` 传给 uv（插件设置「PyPI 镜像」），空 = 官方 PyPI。
 pub fn uv_env(
     layout: &UvLayout,
     proxy: &Effective,
     mirror: &str,
+    pypi_mirror: &str,
     inherited: &[String],
 ) -> Vec<(String, Option<String>)> {
     let p = |x: &Path| Some(x.display().to_string());
@@ -169,6 +171,10 @@ pub fn uv_env(
             Some(crate::download::apply_mirror(PYTHON_DOWNLOAD_BASE, m)),
         ));
     }
+    let idx = pypi_mirror.trim();
+    if !idx.is_empty() {
+        v.push(("UV_DEFAULT_INDEX".to_string(), Some(idx.to_string())));
+    }
     v
 }
 
@@ -190,6 +196,7 @@ pub fn ensure_installed(
     spec: &DriverSpec,
     proxy: &Effective,
     mirror: &str,
+    pypi_mirror: &str,
     hooks: &Hooks,
 ) -> Result<PathBuf, String> {
     let uv = spec.uv.as_ref().ok_or("drivers.toml 缺少 uv")?;
@@ -226,7 +233,10 @@ pub fn ensure_installed(
     let inherited: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
-    let env = uv_env(&layout, proxy, mirror, &inherited);
+    if !pypi_mirror.trim().is_empty() {
+        crate::log_info!("PyPI 镜像：{}", pypi_mirror.trim());
+    }
+    let env = uv_env(&layout, proxy, mirror, pypi_mirror, &inherited);
     run_uv(&uv_bin, &uv_install_args(spec), &env, hooks)?;
     if !bin.exists() {
         return Err(format!(
@@ -699,7 +709,7 @@ pub(crate) mod tests {
         let d = Path::new("/data/drivers");
         let l = UvLayout::new(d, &spec());
         let u = "http://user:pw@192.0.2.10:3128".to_string();
-        let env = uv_env(&l, &Effective::Url(u.clone()), "", &inherited_keys());
+        let env = uv_env(&l, &Effective::Url(u.clone()), "", "", &inherited_keys());
         // 删除都在设置之前
         let first_set = env.iter().position(|(_, v)| v.is_some()).unwrap();
         assert!(env[first_set..].iter().all(|(_, v)| v.is_some()));
@@ -752,6 +762,7 @@ pub(crate) mod tests {
             &l,
             &Effective::Url(s.clone()),
             "",
+            "",
             &inherited_keys(),
         ));
         assert_eq!(m["ALL_PROXY"], s);
@@ -765,6 +776,7 @@ pub(crate) mod tests {
             &l,
             &Effective::Direct,
             "https://ghfast.top/",
+            "",
             &inherited_keys(),
         ));
         for k in PROXY_VARS {
@@ -774,13 +786,27 @@ pub(crate) mod tests {
             m["UV_PYTHON_INSTALL_MIRROR"],
             "https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"
         );
-        let m = apply(&uv_env(&l, &Effective::Direct, "  ", &inherited_keys()));
+        let m = apply(&uv_env(&l, &Effective::Direct, "  ", "", &inherited_keys()));
         assert!(!m.contains_key("UV_PYTHON_INSTALL_MIRROR"));
         assert!(!m.keys().any(|x| x.eq_ignore_ascii_case("NO_PROXY")));
+        // PyPI 镜像：空 = 官方（继承的 UV_DEFAULT_INDEX 也删掉）；填了就是插件设置的那个
+        assert!(!m.contains_key("UV_DEFAULT_INDEX"));
+        let m = apply(&uv_env(
+            &l,
+            &Effective::Direct,
+            "",
+            " https://pypi.tuna.tsinghua.edu.cn/simple ",
+            &inherited_keys(),
+        ));
+        assert_eq!(
+            m["UV_DEFAULT_INDEX"],
+            "https://pypi.tuna.tsinghua.edu.cn/simple"
+        );
         // 用户环境里自己设的 UV_PYTHON_INSTALL_MIRROR 也不继承
         let m = apply(&uv_env(
             &l,
             &Effective::Direct,
+            "",
             "",
             &["UV_PYTHON_INSTALL_MIRROR".to_string()],
         ));
@@ -905,7 +931,7 @@ pub(crate) mod tests {
         s.uv.as_mut().unwrap().sha256 = "4599e5fc".to_string() + &"0".repeat(56);
         let lines = std::sync::Mutex::new(vec![]);
         let e = with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s, &Effective::Direct, "", h)
+            ensure_installed(dir.path(), &s, &Effective::Direct, "", "", h)
         })
         .unwrap_err();
         assert!(e.contains("SHA-256 不一致"), "{e}");
@@ -939,7 +965,14 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
         s.uv.as_mut().unwrap().url = serve_bytes(z);
         let lines = std::sync::Mutex::new(vec![]);
         let bin = with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s, &Effective::Direct, "https://ghfast.top/", h)
+            ensure_installed(
+                dir.path(),
+                &s,
+                &Effective::Direct,
+                "https://ghfast.top/",
+                "https://pypi.tuna.tsinghua.edu.cn/simple",
+                h,
+            )
         })
         .unwrap();
         let l = UvLayout::new(dir.path(), &s);
@@ -964,6 +997,10 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
             "{env}"
         );
         assert!(env.contains("UV_PYTHON_INSTALL_MIRROR=https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"));
+        // 插件设置「PyPI 镜像」以 UV_DEFAULT_INDEX 传给 uv
+        assert!(env
+            .lines()
+            .any(|x| x == "UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple"));
         let got = lines.lock().unwrap().clone();
         assert!(got.iter().any(|x| x == "Resolved 20 packages"), "{got:?}");
         assert!(got
@@ -977,6 +1014,7 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
                 &s,
                 &Effective::Direct,
                 "",
+                "",
                 h
             ))
             .unwrap(),
@@ -987,7 +1025,7 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
         s2.exclude_newer = "2026-12-31T00:00:00Z".into();
         let proxy = "http://192.0.2.10:3128".to_string();
         with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s2, &Effective::Url(proxy.clone()), "", h)
+            ensure_installed(dir.path(), &s2, &Effective::Url(proxy.clone()), "", "", h)
         })
         .unwrap();
         let env = std::fs::read_to_string(l.cache_dir.join("env.txt")).unwrap();
@@ -1013,7 +1051,7 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
         s.uv.as_mut().unwrap().url = serve_bytes(z);
         let lines = std::sync::Mutex::new(vec![]);
         let e = with_hooks(&lines, |h| {
-            ensure_installed(dir.path(), &s, &Effective::Direct, "", h)
+            ensure_installed(dir.path(), &s, &Effective::Direct, "", "", h)
         })
         .unwrap_err();
         assert!(

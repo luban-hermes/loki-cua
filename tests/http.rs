@@ -1161,11 +1161,51 @@ async fn proxy_and_listen_settings() {
         .status,
         422
     );
+    // PyPI 镜像（S2）：要 https://；保存后回显并写进配置；不填 = 官方 PyPI
+    for bad in [
+        "pypi.tuna.tsinghua.edu.cn/simple",
+        "http://192.0.2.5/simple",
+        "https://a b/simple",
+    ] {
+        let r = s
+            .api(
+                "PUT",
+                "/proxy",
+                Some(json!({"mode": "none", "pypi_mirror": bad})),
+            )
+            .await;
+        assert_eq!(r.status, 422, "{bad}");
+        assert!(r.body.contains("invalid_pypi_mirror"), "{}", r.body);
+    }
+    let r = s
+        .api(
+            "PUT",
+            "/proxy",
+            Some(json!({"mode": "none", "pypi_mirror": " https://pypi.tuna.tsinghua.edu.cn/simple "})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        s.api("GET", "/state", None).await.json()["proxy"]["pypi_mirror"],
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
+    );
+    assert_eq!(
+        Config::load(&s.st.paths.config())
+            .unwrap()
+            .unwrap()
+            .proxy
+            .pypi_mirror,
+        "https://pypi.tuna.tsinghua.edu.cn/simple"
+    );
     assert_eq!(
         s.api("PUT", "/proxy", Some(json!({"mode": "none"})))
             .await
             .status,
         200
+    );
+    assert_eq!(
+        s.api("GET", "/state", None).await.json()["proxy"]["pypi_mirror"],
+        ""
     );
     assert_eq!(
         s.api("GET", "/state", None).await.json()["proxy"]["detected"]["source"],
