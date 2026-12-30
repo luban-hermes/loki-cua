@@ -4,6 +4,7 @@
 # installer = "uv-tool"：先下锁定版本的 uv（zip，核对 SHA-256），再 `uv tool install <package>==<version>`。
 # size：下载包的字节数，下载时超过它立刻中止并删掉 .part（不写的按 512 MB 上限）。
 # env：启动驱动时额外设置的环境变量。
+# daemon：插件自己拉起的包内 daemon（macOS Cua Driver），参数里的 {socket}、{pid_file} 换成插件私有路径。
 
 [linux-x64]
 driver = "agent-desktop"
@@ -58,7 +59,15 @@ sha256 = "fe4e5cc713a14f070a1af2ad6ee6728e01d15fd35ed4a4e2c7b7474ea15676e2"
 size = 11433448
 archive = "tar.gz"
 bin = "cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app/Contents/MacOS/cua-driver"
-args = ["mcp"]
+# 驱动命令只连插件私有的 daemon（{socket} = <数据目录>/drivers/run/cua-driver.sock）。
+# 不带 --socket 时上游会去拉 /Applications/CuaDriver.app 并用默认 socket，不能用。
+args = ["mcp", "--socket", "{socket}"]
+
+# 插件自己用 `open -n -g <包内 CuaDriver.app> --args <args>` 拉起 daemon（授权记在 com.trycua.driver 上），
+# 插件停止、驱动重启时 `cua-driver stop --socket {socket}`，不行按 pid 结束。
+[macos-arm64.daemon]
+app = "cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app"
+args = ["serve", "--socket", "{socket}", "--pid-file", "{pid_file}"]
 
 [macos-arm64.env]
 # 关掉 Cua Driver 默认开启的匿名统计

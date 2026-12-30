@@ -5,7 +5,8 @@
 //!    核对 SHA-256，不一致删掉报错；只解出 `uv.exe` 到 `drivers/uv/<版本>/`。
 //! 2. `uv tool install windows-mcp==<锁定版本> --python 3.14`：Python 由 uv 下载管理，
 //!    `UV_TOOL_DIR`、`UV_TOOL_BIN_DIR`、`UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR`
-//!    全部指到插件 `drivers/` 下，不写注册表、不往用户 PATH 目录放文件、不读用户的 uv 配置；
+//!    全部指到插件 `drivers/` 下，不写注册表、不往用户 PATH 目录放文件、不读用户的 uv 配置，
+//!    也不继承用户环境里的 `UV_*`、`NO_PROXY`；
 //!    代理按插件设置传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），镜像前缀用于 Python 下载（`UV_PYTHON_INSTALL_MIRROR`）。
 //! 3. 装好后写 `.installed` 标记；之后启动 `windows-mcp serve --transport stdio`。
 //!
@@ -89,10 +90,9 @@ pub fn uv_install_args(spec: &DriverSpec) -> Vec<String> {
         "--python".to_string(),
         spec.python.clone(),
     ];
-    if !spec.exclude_newer.is_empty() {
-        a.push("--exclude-newer".into());
-        a.push(spec.exclude_newer.clone());
-    }
+    // exclude_newer 必填（parse_drivers 已校验为 RFC 3339）
+    a.push("--exclude-newer".into());
+    a.push(spec.exclude_newer.clone());
     a.push(format!("{}=={}", spec.package, spec.version));
     a
 }
@@ -107,12 +107,37 @@ pub const PROXY_VARS: [&str; 6] = [
     "all_proxy",
 ];
 
+/// 继承来的环境变量里要删掉的：所有 `UV_*`（如 `UV_INDEX_URL`、`UV_DEFAULT_INDEX`、`UV_OFFLINE`、
+/// `UV_INSECURE_HOST`，会改变装出来的包）和 `NO_PROXY`（会绕开插件代理）。名字不分大小写。
+pub fn inherited_to_clear(inherited: &[String]) -> Vec<String> {
+    inherited
+        .iter()
+        .filter(|k| {
+            let u = k.to_ascii_uppercase();
+            u.starts_with("UV_") || u == "NO_PROXY"
+        })
+        .cloned()
+        .collect()
+}
+
 /// 给 uv 子进程的环境变量：`None` 表示删掉。**先删后设**（Windows 环境变量名不分大小写，
 /// 先设 `HTTPS_PROXY` 再删 `https_proxy` 会把刚设的也删掉），调用方按顺序应用。
-pub fn uv_env(layout: &UvLayout, proxy: &Effective, mirror: &str) -> Vec<(String, Option<String>)> {
+/// `inherited` 是插件进程当前环境变量的名字：其中的 `UV_*`、`NO_PROXY` 全部删掉，只留插件自己设的。
+pub fn uv_env(
+    layout: &UvLayout,
+    proxy: &Effective,
+    mirror: &str,
+    inherited: &[String],
+) -> Vec<(String, Option<String>)> {
     let p = |x: &Path| Some(x.display().to_string());
     let mut v: Vec<(String, Option<String>)> =
         PROXY_VARS.iter().map(|k| (k.to_string(), None)).collect();
+    v.extend(
+        ["NO_PROXY", "no_proxy"]
+            .iter()
+            .map(|k| (k.to_string(), None)),
+    );
+    v.extend(inherited_to_clear(inherited).into_iter().map(|k| (k, None)));
     v.extend([
         ("UV_TOOL_DIR".to_string(), p(&layout.tool_dir)),
         ("UV_TOOL_BIN_DIR".to_string(), p(&layout.tool_bin_dir)),
@@ -198,7 +223,10 @@ pub fn ensure_installed(
         spec.python,
         spec.exclude_newer
     );
-    let env = uv_env(&layout, proxy, mirror);
+    let inherited: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    let env = uv_env(&layout, proxy, mirror, &inherited);
     run_uv(&uv_bin, &uv_install_args(spec), &env, hooks)?;
     if !bin.exists() {
         return Err(format!(
@@ -274,6 +302,8 @@ fn run_uv(
     env: &[(String, Option<String>)],
     hooks: &Hooks,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(uv_bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -286,13 +316,19 @@ fn run_uv(
         };
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("uv 启动失败：{}：{e}", uv_bin.display()))?;
+    // Windows：uv 放进 Job Object，停止时连同它拉起的 Python 等孙进程一起结束（S4）
+    #[cfg(windows)]
+    let job = match super::winjob::KillJob::new().and_then(|j| j.assign(&child).map(|_| j)) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            crate::log_warn!("uv 放进 Job Object 失败（{e}），停止时改用 taskkill /T");
+            None
+        }
+    };
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -326,6 +362,16 @@ fn run_uv(
     let status = loop {
         take_lines(&mut last);
         if (hooks.stopping)() {
+            #[cfg(windows)]
+            match &job {
+                Some(j) => j.terminate(),
+                None => {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &child.id().to_string()])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err("插件正在停止，已中止安装".into());
@@ -610,22 +656,32 @@ pub(crate) mod tests {
                 "windows-mcp==0.9.1"
             ]
         );
-        let mut s = spec();
-        s.exclude_newer.clear();
-        assert!(!uv_install_args(&s).contains(&"--exclude-newer".to_string()));
         assert!(install_fingerprint(&spec()).contains("windows-mcp==0.9.1 python 3.14 uv 0.14.0"));
+    }
+
+    /// 模拟用户环境：旧代理、uv 的索引 / 离线 / 不校验主机、NO_PROXY（大小写混着）。
+    const INHERITED: [(&str, &str); 9] = [
+        ("https_proxy", "http://192.0.2.99:1"),
+        ("ALL_PROXY", "socks5://192.0.2.99:2"),
+        ("PATH", "/usr/bin"),
+        ("UV_DEFAULT_INDEX", "https://192.0.2.98/simple"),
+        ("uv_index_url", "https://192.0.2.97/simple"),
+        ("UV_OFFLINE", "1"),
+        ("UV_INSECURE_HOST", "192.0.2.98"),
+        ("NO_PROXY", "*"),
+        ("no_proxy", "pypi.org"),
+    ];
+
+    fn inherited_keys() -> Vec<String> {
+        INHERITED.iter().map(|(k, _)| k.to_string()).collect()
     }
 
     /// 按顺序应用（先删后设），得到最终环境。
     fn apply(env: &[(String, Option<String>)]) -> HashMap<String, String> {
-        let mut m: HashMap<String, String> = [
-            ("https_proxy", "http://192.0.2.99:1"),
-            ("ALL_PROXY", "socks5://192.0.2.99:2"),
-            ("PATH", "/usr/bin"),
-        ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+        let mut m: HashMap<String, String> = INHERITED
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         for (k, v) in env {
             match v {
                 // Windows 不分大小写：删时把同名不同大小写的都删掉
@@ -643,7 +699,7 @@ pub(crate) mod tests {
         let d = Path::new("/data/drivers");
         let l = UvLayout::new(d, &spec());
         let u = "http://user:pw@192.0.2.10:3128".to_string();
-        let env = uv_env(&l, &Effective::Url(u.clone()), "");
+        let env = uv_env(&l, &Effective::Url(u.clone()), "", &inherited_keys());
         // 删除都在设置之前
         let first_set = env.iter().position(|(_, v)| v.is_some()).unwrap();
         assert!(env[first_set..].iter().all(|(_, v)| v.is_some()));
@@ -669,9 +725,35 @@ pub(crate) mod tests {
         assert_eq!(m["UV_NO_CONFIG"], "1");
         assert!(!m.contains_key("UV_PYTHON_INSTALL_MIRROR"));
         assert_eq!(m["PATH"], "/usr/bin");
+        // S2：继承来的 UV_*、NO_PROXY 全部删掉，只剩插件自己设的 UV_*
+        for k in [
+            "UV_DEFAULT_INDEX",
+            "UV_INDEX_URL",
+            "UV_OFFLINE",
+            "UV_INSECURE_HOST",
+            "NO_PROXY",
+        ] {
+            assert!(!m.keys().any(|x| x.eq_ignore_ascii_case(k)), "{k} 应删掉");
+        }
+        let ours: Vec<&str> = env
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        for k in m
+            .keys()
+            .filter(|k| k.to_ascii_uppercase().starts_with("UV_"))
+        {
+            assert!(ours.contains(&k.as_str()), "{k} 不是插件设的");
+        }
         // SOCKS5 原样传
         let s = "socks5h://192.0.2.11:1080".to_string();
-        let m = apply(&uv_env(&l, &Effective::Url(s.clone()), ""));
+        let m = apply(&uv_env(
+            &l,
+            &Effective::Url(s.clone()),
+            "",
+            &inherited_keys(),
+        ));
         assert_eq!(m["ALL_PROXY"], s);
         assert_eq!(m["HTTPS_PROXY"], s);
     }
@@ -679,7 +761,12 @@ pub(crate) mod tests {
     #[test]
     fn uv_env_direct_clears_inherited_proxy_and_sets_mirror() {
         let l = UvLayout::new(Path::new("/d"), &spec());
-        let m = apply(&uv_env(&l, &Effective::Direct, "https://ghfast.top/"));
+        let m = apply(&uv_env(
+            &l,
+            &Effective::Direct,
+            "https://ghfast.top/",
+            &inherited_keys(),
+        ));
         for k in PROXY_VARS {
             assert!(!m.keys().any(|x| x.eq_ignore_ascii_case(k)), "{k} 应删掉");
         }
@@ -687,8 +774,36 @@ pub(crate) mod tests {
             m["UV_PYTHON_INSTALL_MIRROR"],
             "https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"
         );
-        let m = apply(&uv_env(&l, &Effective::Direct, "  "));
+        let m = apply(&uv_env(&l, &Effective::Direct, "  ", &inherited_keys()));
         assert!(!m.contains_key("UV_PYTHON_INSTALL_MIRROR"));
+        assert!(!m.keys().any(|x| x.eq_ignore_ascii_case("NO_PROXY")));
+        // 用户环境里自己设的 UV_PYTHON_INSTALL_MIRROR 也不继承
+        let m = apply(&uv_env(
+            &l,
+            &Effective::Direct,
+            "",
+            &["UV_PYTHON_INSTALL_MIRROR".to_string()],
+        ));
+        assert!(!m.contains_key("UV_PYTHON_INSTALL_MIRROR"));
+    }
+
+    #[test]
+    fn inherited_uv_and_no_proxy_cleared() {
+        let keys: Vec<String> = [
+            "UV_INDEX_URL",
+            "uv_offline",
+            "No_Proxy",
+            "PATH",
+            "UVX",
+            "PYTHONPATH",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            inherited_to_clear(&keys),
+            vec!["UV_INDEX_URL", "uv_offline", "No_Proxy"]
+        );
     }
 
     #[test]

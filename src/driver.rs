@@ -69,12 +69,30 @@ pub struct DriverSpec {
     /// `uv-tool`：Python 版本（由 uv 下载管理）
     #[serde(default)]
     pub python: String,
-    /// `uv-tool`：依赖只取这个时间点以前发布的版本（`uv --exclude-newer`），每次装出来一样
+    /// `uv-tool`：依赖只取这个时间点以前发布的版本（`uv --exclude-newer`），每次装出来一样。必填，RFC 3339
     #[serde(default)]
     pub exclude_newer: String,
     /// `uv-tool`：锁定版本的 uv
     #[serde(default)]
     pub uv: Option<UvSpec>,
+    /// macOS Cua Driver：插件自己拉起的包内 daemon（见 [`crate::drivers::macos::Daemon`]）
+    #[serde(default)]
+    pub daemon: Option<DaemonSpec>,
+}
+
+/// 插件自己拉起、看护的 daemon（macOS Cua Driver）：驱动命令只是连它的代理。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DaemonSpec {
+    /// 包内 `.app` 的相对路径（`bin` 必须在它的 `Contents/MacOS/` 下）
+    pub app: String,
+    /// `serve` 参数，必须带 `--socket {socket}`；可用 `{pid_file}`
+    pub args: Vec<String>,
+}
+
+/// 参数里有没有 `--socket {socket}`（插件私有 socket）。
+pub fn has_private_socket(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--socket" && w[1] == crate::drivers::macos::SOCKET_PLACEHOLDER)
 }
 
 /// 锁定版本的 astral-sh/uv（GitHub Release 的 zip）。
@@ -164,6 +182,10 @@ pub fn parse_drivers(text: &str) -> Result<HashMap<String, DriverSpec>, String> 
             if s.package.is_empty() || s.python.is_empty() {
                 return Err(format!("{k}: package / python 不完整"));
             }
+            // 依赖解析的截止时间必须写，且是 RFC 3339（漏写会失去可复现性）
+            if chrono::DateTime::parse_from_rfc3339(&s.exclude_newer).is_err() {
+                return Err(format!("{k}: exclude_newer 要写 RFC 3339 时间"));
+            }
             if !sha256_ok(&uv.sha256) {
                 return Err(format!("{k}: uv sha256 格式不对"));
             }
@@ -188,6 +210,26 @@ pub fn parse_drivers(text: &str) -> Result<HashMap<String, DriverSpec>, String> 
             }
             if s.size == Some(0) {
                 return Err(format!("{k}: size 要大于 0"));
+            }
+        }
+        if let Some(d) = &s.daemon {
+            // daemon 必须是包内核对过的 .app，驱动和 daemon 都只用插件私有 socket（不走上游默认 socket、
+            // 不让上游去拉 /Applications 下的副本）
+            if !safe_rel_path(&d.app)
+                || !d.app.ends_with(".app")
+                || !s.bin.starts_with(&format!("{}/Contents/MacOS/", d.app))
+            {
+                return Err(format!(
+                    "{k}: daemon.app 要是包内的 .app，bin 在它的 Contents/MacOS/ 下"
+                ));
+            }
+            if !has_private_socket(&d.args) || !has_private_socket(&s.args) {
+                return Err(format!(
+                    "{k}: 驱动和 daemon 的参数都要带 --socket {{socket}}"
+                ));
+            }
+            if s.args.iter().any(|a| a == "--direct") {
+                return Err(format!("{k}: 有 daemon 时驱动不能用 --direct"));
             }
         }
     }
@@ -353,6 +395,8 @@ pub struct DriverManager {
     tail: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
     proxy: Mutex<ProxyConfig>,
+    /// 插件私有的 daemon（macOS Cua Driver）；驱动启动前确保它在，停止、重启时结束它
+    daemon: Mutex<Option<Arc<crate::drivers::macos::Daemon>>>,
 }
 
 const TAIL_LINES: usize = 20;
@@ -381,6 +425,7 @@ impl DriverManager {
             tail: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
             proxy: Mutex::new(proxy),
+            daemon: Mutex::new(None),
         })
     }
 
@@ -508,7 +553,14 @@ impl DriverManager {
             match res {
                 Ok(Ok(bin)) => {
                     let s = self.spec.clone().unwrap_or_default();
-                    (bin, s.args, s.env)
+                    match &s.daemon {
+                        Some(d) => {
+                            let (daemon, args) = self.daemon_for(&s, d, &bin);
+                            *self.daemon.lock().unwrap() = Some(Arc::new(daemon));
+                            (bin, args, s.env)
+                        }
+                        None => (bin, s.args, s.env),
+                    }
                 }
                 Ok(Err(e)) => {
                     crate::log_error!("驱动下载失败：{e}");
@@ -577,6 +629,54 @@ impl DriverManager {
         std::fs::rename(&tmp_dir, &final_dir).map_err(|e| e.to_string())?;
         crate::log_info!("驱动 {} {} 已下载并核对 SHA-256", spec.driver, spec.version);
         Ok(bin)
+    }
+
+    /// 包内 daemon 与替换好占位符的驱动参数。
+    fn daemon_for(
+        &self,
+        spec: &DriverSpec,
+        d: &DaemonSpec,
+        bin: &Path,
+    ) -> (crate::drivers::macos::Daemon, Vec<String>) {
+        use crate::drivers::macos::{fill_placeholders, Daemon, DaemonPaths};
+        let paths = DaemonPaths::new(&self.dir, &spec.driver);
+        let root = self.dir.join(&spec.driver).join(&spec.version);
+        let daemon = Daemon::new(
+            bin.to_path_buf(),
+            root.join(&d.app),
+            fill_placeholders(&d.args, &paths),
+            spec.env.clone(),
+            paths.clone(),
+        );
+        (daemon, fill_placeholders(&spec.args, &paths))
+    }
+
+    fn current_daemon(&self) -> Option<Arc<crate::drivers::macos::Daemon>> {
+        self.daemon.lock().unwrap().clone()
+    }
+
+    /// 驱动启动前：确保私有 socket 上是插件这份 daemon。
+    async fn ensure_daemon(&self) -> Result<(), String> {
+        let Some(d) = self.current_daemon() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            d.ensure(&|l| crate::log_info!("Cua Driver daemon：{l}"))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// 结束插件私有的 daemon（停止、驱动重启、不可用时）。
+    async fn stop_daemon(&self) {
+        let Some(d) = self.current_daemon() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || d.stop()).await {
+            Ok(Ok(())) => crate::log_info!("Cua Driver daemon 已结束"),
+            Ok(Err(e)) => crate::log_warn!("{e}"),
+            Err(e) => crate::log_warn!("结束 daemon 失败：{e}"),
+        }
     }
 
     fn set_stage(&self, s: String) {
@@ -649,7 +749,21 @@ impl DriverManager {
             }
             starts += 1;
             self.set_phase(Phase::Starting);
-            let reason = match self.spawn(&bin, &args, &env).await {
+            let started = match self.ensure_daemon().await {
+                Ok(()) => self.spawn(&bin, &args, &env).await,
+                Err(e) => Err(format!("包内 daemon 没有就绪：{e}")),
+            };
+            if self.shutting_down.load(Ordering::SeqCst) {
+                // 准备期间插件开始停止：刚起的驱动和 daemon 都结束掉
+                if let Ok((mut child, _)) = started {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                self.stop_daemon().await;
+                self.set_phase(Phase::Stopped);
+                return;
+            }
+            let reason = match started {
                 Ok((mut child, kill_rx)) => {
                     self.set_phase(Phase::Ready);
                     crate::log_info!(
@@ -678,6 +792,8 @@ impl DriverManager {
                         self.set_phase(Phase::Stopped);
                         return;
                     }
+                    // 驱动重启时 daemon 也重新拉起
+                    self.stop_daemon().await;
                     let st = status
                         .map(|s| s.to_string())
                         .unwrap_or_else(|e| e.to_string());
@@ -708,6 +824,7 @@ impl DriverManager {
                     ));
                 }
                 crate::log_error!("{msg}");
+                self.stop_daemon().await;
                 self.set_phase(Phase::Unavailable(msg));
                 return;
             }
@@ -919,6 +1036,8 @@ impl DriverManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+        // 插件私有的 daemon 不是驱动进程的子进程，要单独结束
+        self.stop_daemon().await;
         self.set_phase(Phase::Stopped);
     }
 }
@@ -970,7 +1089,15 @@ mod tests {
         let mac = &m["macos-arm64"];
         assert_eq!(mac.driver, "cua-driver");
         assert!(mac.downloadable() && !mac.is_uv_tool());
-        assert_eq!(mac.args, vec!["mcp"]);
+        // M1：驱动只连插件私有的 daemon（--socket），不让上游去拉 /Applications/CuaDriver.app
+        assert_eq!(mac.args, vec!["mcp", "--socket", "{socket}"]);
+        let d = mac.daemon.as_ref().expect("macOS 要由插件拉起包内 daemon");
+        assert!(mac.bin.starts_with(&format!("{}/Contents/MacOS/", d.app)));
+        assert_eq!(
+            d.args,
+            vec!["serve", "--socket", "{socket}", "--pid-file", "{pid_file}"]
+        );
+        assert!(m["linux-x64"].daemon.is_none() && m["windows-x64"].daemon.is_none());
         assert!(mac
             .url
             .contains(&format!("cua-driver-rs-v{}/", mac.version)));
@@ -986,7 +1113,7 @@ mod tests {
     #[test]
     fn uv_tool_entries_validated() {
         let good = format!(
-            "[windows-x64]\ndriver='windows-mcp'\ninstaller='uv-tool'\nversion='0.9.1'\npackage='windows-mcp'\npython='3.14'\nbin='windows-mcp'\n[windows-x64.uv]\nversion='0.14.0'\nurl='https://github.com/astral-sh/uv/releases/download/0.14.0/uv.zip'\nsha256='{}'\narchive='zip'\nbin='uv'\n",
+            "[windows-x64]\ndriver='windows-mcp'\ninstaller='uv-tool'\nversion='0.9.1'\npackage='windows-mcp'\npython='3.14'\nexclude_newer='2026-12-30T00:00:00Z'\nbin='windows-mcp'\n[windows-x64.uv]\nversion='0.14.0'\nurl='https://github.com/astral-sh/uv/releases/download/0.14.0/uv.zip'\nsha256='{}'\narchive='zip'\nbin='uv'\n",
             "a".repeat(64)
         );
         assert!(parse_drivers(&good).is_ok());
@@ -1001,6 +1128,17 @@ mod tests {
             ),
             ("bin='windows-mcp'", "bin='../windows-mcp'"),
             ("installer='uv-tool'", "installer='pip'"),
+            // exclude_newer 不能空、不能不是 RFC 3339
+            ("exclude_newer='2026-12-30T00:00:00Z'", "exclude_newer=''"),
+            (
+                "exclude_newer='2026-12-30T00:00:00Z'",
+                "exclude_newer='2026-12-30'",
+            ),
+            (
+                "exclude_newer='2026-12-30T00:00:00Z'",
+                "exclude_newer='yesterday'",
+            ),
+            ("exclude_newer='2026-12-30T00:00:00Z'\n", ""),
         ] {
             let bad = good.replacen(from, to, 1);
             assert!(parse_drivers(&bad).is_err(), "{from} -> {to}");
@@ -1038,6 +1176,92 @@ mod tests {
         assert!(parse_drivers(&bad).is_err());
         let zero = format!("[linux-x64]\ndriver='x'\nversion='v1'\nurl='https://github.com/a/b'\nsha256='{}'\nsize=0\narchive='tar.gz'\nbin='x'\n", "a".repeat(64));
         assert!(parse_drivers(&zero).is_err());
+    }
+
+    fn mac_entry() -> String {
+        format!(
+            "[macos-arm64]\ndriver='cua-driver'\nversion='0.89.0'\nurl='https://github.com/trycua/cua/releases/download/x.tar.gz'\nsha256='{}'\narchive='tar.gz'\nbin='p/CuaDriver.app/Contents/MacOS/cua-driver'\nargs=['mcp', '--socket', '{{socket}}']\n[macos-arm64.daemon]\napp='p/CuaDriver.app'\nargs=['serve', '--socket', '{{socket}}', '--pid-file', '{{pid_file}}']\n",
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn daemon_entries_validated() {
+        let good = mac_entry();
+        assert!(parse_drivers(&good).is_ok(), "{good}");
+        for (from, to) in [
+            // 驱动不带 --socket：上游会去拉 /Applications 的副本
+            ("args=['mcp', '--socket', '{socket}']", "args=['mcp']"),
+            (
+                "args=['mcp', '--socket', '{socket}']",
+                "args=['mcp', '--socket', '/tmp/x.sock']",
+            ),
+            (
+                "args=['mcp', '--socket', '{socket}']",
+                "args=['mcp', '--direct', '--socket', '{socket}']",
+            ),
+            ("args=['serve', '--socket', '{socket}',", "args=['serve',"),
+            ("app='p/CuaDriver.app'", "app='/Applications/CuaDriver.app'"),
+            ("app='p/CuaDriver.app'", "app='q/CuaDriver.app'"),
+            ("app='p/CuaDriver.app'", "app='p/CuaDriver'"),
+            ("app='p/CuaDriver.app'", "app='../p/CuaDriver.app'"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            assert!(parse_drivers(&bad).is_err(), "{from} -> {to}");
+        }
+        assert!(has_private_socket(&[
+            "mcp".into(),
+            "--socket".into(),
+            "{socket}".into()
+        ]));
+        assert!(!has_private_socket(&["mcp".into(), "{socket}".into()]));
+    }
+
+    /// 驱动管理器实际用的命令行：`cua-driver mcp --socket <drivers>/run/cua-driver.sock`，
+    /// daemon 是 drivers 下核对过的包内 CuaDriver.app，同一个 socket。
+    #[test]
+    fn mac_driver_command_line_uses_private_socket() {
+        let m = parse_drivers(DRIVERS_TOML).unwrap();
+        let spec = m["macos-arm64"].clone();
+        let dir = Path::new("/Users/u/Library/Application Support/loki-cua/drivers");
+        let mgr = DriverManager::new(
+            Some(spec.clone()),
+            dir,
+            DriverOptions {
+                has_desktop: true,
+                ..Default::default()
+            },
+            ProxyConfig::default(),
+        );
+        let bin = dir.join("cua-driver/0.89.0").join(&spec.bin);
+        let (daemon, args) = mgr.daemon_for(&spec, spec.daemon.as_ref().unwrap(), &bin);
+        let sock = dir.join("run/cua-driver.sock").display().to_string();
+        assert_eq!(
+            args,
+            vec!["mcp".to_string(), "--socket".into(), sock.clone()]
+        );
+        assert_eq!(daemon.bin, bin);
+        assert_eq!(
+            daemon.app,
+            dir.join("cua-driver/0.89.0/cua-driver-rs-0.89.0-darwin-arm64-cli/CuaDriver.app")
+        );
+        assert!(daemon
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--socket" && w[1] == sock));
+        assert_eq!(
+            daemon
+                .env
+                .get("CUA_DRIVER_RS_TELEMETRY_ENABLED")
+                .map(String::as_str),
+            Some("false")
+        );
+        let (prog, open) = daemon.launch_command();
+        assert_eq!(prog, Path::new("/usr/bin/open"));
+        assert!(open.contains(&daemon.app.display().to_string()));
+        assert!(!open.iter().any(|a| a.starts_with("/Applications")));
+        assert!(sock.len() <= crate::drivers::macos::MAX_SOCKET_PATH);
     }
 
     #[test]
