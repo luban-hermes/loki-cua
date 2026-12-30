@@ -5,7 +5,7 @@
 use crate::config::ProxyConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,9 +34,13 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DriverSpec {
     pub driver: String,
+    /// 安装方式：`release`（默认，下载 GitHub Release 的 tar.gz 解出可执行文件）或
+    /// `uv-tool`（Windows-MCP：先下 uv，再 `uv tool install <package>==<version>`）。
+    #[serde(default)]
+    pub installer: String,
     #[serde(default)]
     pub repo: String,
     #[serde(default)]
@@ -56,12 +60,58 @@ pub struct DriverSpec {
     pub bin: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// 启动驱动时额外设置的环境变量（如关掉驱动自带的遥测）。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// `uv-tool`：PyPI 包名（版本是 `version`，锁死）
+    #[serde(default)]
+    pub package: String,
+    /// `uv-tool`：Python 版本（由 uv 下载管理）
+    #[serde(default)]
+    pub python: String,
+    /// `uv-tool`：依赖只取这个时间点以前发布的版本（`uv --exclude-newer`），每次装出来一样
+    #[serde(default)]
+    pub exclude_newer: String,
+    /// `uv-tool`：锁定版本的 uv
+    #[serde(default)]
+    pub uv: Option<UvSpec>,
 }
+
+/// 锁定版本的 astral-sh/uv（GitHub Release 的 zip）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UvSpec {
+    pub version: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub license: String,
+    pub url: String,
+    pub sha256: String,
+    /// 下载包的字节数（超过就中止，#1990）；不写按 512 MB
+    #[serde(default)]
+    pub size: Option<u64>,
+    pub archive: String,
+    pub bin: String,
+}
+
+impl UvSpec {
+    pub fn max_download_bytes(&self) -> u64 {
+        self.size
+            .unwrap_or(crate::download::DEFAULT_MAX_DOWNLOAD_BYTES)
+    }
+}
+
+pub const INSTALLER_RELEASE: &str = "release";
+pub const INSTALLER_UV_TOOL: &str = "uv-tool";
 
 impl DriverSpec {
     /// 本版本是否已接入（有下载地址）。
     pub fn downloadable(&self) -> bool {
-        !self.url.is_empty()
+        if self.is_uv_tool() {
+            self.uv.as_ref().map(|u| !u.url.is_empty()).unwrap_or(false)
+        } else {
+            !self.url.is_empty()
+        }
     }
 
     /// 下载最多允许的字节数：写了 `size` 用它，否则 512 MB。
@@ -69,17 +119,69 @@ impl DriverSpec {
         self.size
             .unwrap_or(crate::download::DEFAULT_MAX_DOWNLOAD_BYTES)
     }
+    pub fn is_uv_tool(&self) -> bool {
+        self.installer == INSTALLER_UV_TOOL
+    }
+}
+
+fn sha256_ok(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 压缩包里的相对路径：不能为空、不能是绝对路径、不能含 `..`。
+fn safe_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.starts_with('\\')
+        && !p.contains(':')
+        && p.split(['/', '\\']).all(|c| !c.is_empty() && c != "..")
+}
+
+/// 锁定的版本号只许字母数字和 `.`、`-`、`+`（不许 `>=`、`*`、`~` 之类的范围写法）。
+fn exact_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
 pub fn parse_drivers(text: &str) -> Result<HashMap<String, DriverSpec>, String> {
     let map: HashMap<String, DriverSpec> = toml::from_str(text).map_err(|e| e.to_string())?;
     for (k, s) in &map {
-        if s.downloadable() {
-            if s.sha256.len() != 64 || !s.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !matches!(
+            s.installer.as_str(),
+            "" | INSTALLER_RELEASE | INSTALLER_UV_TOOL
+        ) {
+            return Err(format!("{k}: 不认识的 installer {}", s.installer));
+        }
+        if !s.downloadable() {
+            continue;
+        }
+        if !exact_version(&s.version) || !safe_rel_path(&s.bin) {
+            return Err(format!("{k}: version / bin 不对"));
+        }
+        if s.is_uv_tool() {
+            let uv = s.uv.as_ref().ok_or_else(|| format!("{k}: 缺少 uv"))?;
+            if s.package.is_empty() || s.python.is_empty() {
+                return Err(format!("{k}: package / python 不完整"));
+            }
+            if !sha256_ok(&uv.sha256) {
+                return Err(format!("{k}: uv sha256 格式不对"));
+            }
+            if !exact_version(&uv.version) || uv.archive != "zip" || !safe_rel_path(&uv.bin) {
+                return Err(format!("{k}: uv 的 version / archive / bin 不对"));
+            }
+            if !uv.url.starts_with("https://github.com/") {
+                return Err(format!("{k}: uv 只从 GitHub Release 下载"));
+            }
+            if uv.size == Some(0) {
+                return Err(format!("{k}: uv size 要大于 0"));
+            }
+        } else {
+            if !sha256_ok(&s.sha256) {
                 return Err(format!("{k}: sha256 格式不对"));
             }
-            if s.version.is_empty() || s.bin.is_empty() || s.archive != "tar.gz" {
-                return Err(format!("{k}: version / bin / archive 不完整"));
+            if s.archive != "tar.gz" {
+                return Err(format!("{k}: archive 只支持 tar.gz"));
             }
             if !s.url.starts_with("https://github.com/") {
                 return Err(format!("{k}: 只从 GitHub Release 下载"));
@@ -237,6 +339,8 @@ struct Inner {
     kill: Option<oneshot::Sender<()>>,
     restarts: u32,
     progress: Option<(u64, Option<u64>)>,
+    /// 准备驱动时的当前步骤（设置页显示）
+    stage: Option<String>,
     instructions: Option<String>,
 }
 
@@ -270,6 +374,7 @@ impl DriverManager {
                 kill: None,
                 restarts: 0,
                 progress: None,
+                stage: None,
                 instructions: None,
             }),
             desktop: tokio::sync::Mutex::new(()),
@@ -318,7 +423,12 @@ impl DriverManager {
     pub fn status(&self) -> DriverStatus {
         let g = self.inner.lock().unwrap();
         let (state, reason_code, detail, can_retry) = match &g.phase {
-            Phase::Idle | Phase::Downloading => ("downloading", None, "正在准备驱动".to_string(), false),
+            Phase::Idle | Phase::Downloading => (
+                "downloading",
+                None,
+                g.stage.clone().unwrap_or_else(|| "正在准备驱动".to_string()),
+                false,
+            ),
             Phase::Starting => ("downloading", None, "正在启动驱动".to_string(), false),
             Phase::Ready => ("ready", None, "运行中".to_string(), false),
             Phase::NoDesktop => (
@@ -370,6 +480,7 @@ impl DriverManager {
             }
             g.phase = Phase::Idle;
             g.restarts = 0;
+            g.stage = None;
         }
         self.launch();
         true
@@ -383,8 +494,8 @@ impl DriverManager {
             self.set_phase(Phase::NoDesktop);
             return;
         }
-        let (bin, args) = if let Some(o) = &self.opts.override_cmd {
-            o.clone()
+        let (bin, args, env) = if let Some(o) = &self.opts.override_cmd {
+            (o.0.clone(), o.1.clone(), BTreeMap::new())
         } else {
             let Some(spec) = self.spec.clone().filter(|s| s.downloadable()) else {
                 crate::log_warn!("本版本尚未接入 {} 的驱动", current_platform());
@@ -395,13 +506,10 @@ impl DriverManager {
             let me = self.clone();
             let res = tokio::task::spawn_blocking(move || me.ensure_installed(&spec)).await;
             match res {
-                Ok(Ok(bin)) => (
-                    bin,
-                    self.spec
-                        .as_ref()
-                        .map(|s| s.args.clone())
-                        .unwrap_or_default(),
-                ),
+                Ok(Ok(bin)) => {
+                    let s = self.spec.clone().unwrap_or_default();
+                    (bin, s.args, s.env)
+                }
                 Ok(Err(e)) => {
                     crate::log_error!("驱动下载失败：{e}");
                     self.set_phase(Phase::DownloadFailed(e));
@@ -413,11 +521,14 @@ impl DriverManager {
                 }
             }
         };
-        self.supervise(bin, args).await;
+        self.supervise(bin, args, env).await;
     }
 
     /// 检查 `drivers/<driver>/<version>/` 里是否已有核对过的版本，没有就下载。返回可执行文件路径。
     fn ensure_installed(self: &Arc<Self>, spec: &DriverSpec) -> Result<PathBuf, String> {
+        if spec.is_uv_tool() {
+            return self.ensure_uv_tool(spec);
+        }
         let final_dir = self.dir.join(&spec.driver).join(&spec.version);
         let marker = final_dir.join(".sha256");
         let bin = final_dir.join(exe_name(&spec.bin));
@@ -443,6 +554,7 @@ impl DriverManager {
         std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
         let archive = dl_dir.join(format!("{}-{}.tar.gz", spec.driver, spec.version));
         let me = self.clone();
+        self.set_stage(format!("正在下载 {} {}", spec.driver, spec.version));
         crate::download::download_verified(
             &agent,
             &url,
@@ -467,8 +579,68 @@ impl DriverManager {
         Ok(bin)
     }
 
+    fn set_stage(&self, s: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.stage = Some(s);
+        g.progress = None;
+    }
+
+    fn push_tail(&self, line: &str) {
+        let short: String = line.chars().take(500).collect();
+        let mut t = self.tail.lock().unwrap();
+        t.push_back(short);
+        while t.len() > TAIL_LINES {
+            t.pop_front();
+        }
+    }
+
+    /// Windows-MCP：下载锁定版本的 uv，再用它把锁定版本的 windows-mcp 装到 `drivers/` 下。
+    fn ensure_uv_tool(self: &Arc<Self>, spec: &DriverSpec) -> Result<PathBuf, String> {
+        let proxy_cfg = self.proxy.lock().unwrap().clone();
+        let (eff, detected) = crate::proxy::effective(&proxy_cfg);
+        crate::log_info!(
+            "准备驱动 {} {}（代理：{} {}；镜像前缀：{}）",
+            spec.driver,
+            spec.version,
+            detected.source,
+            detected.url.unwrap_or_default(),
+            if proxy_cfg.github_mirror.trim().is_empty() {
+                "无"
+            } else {
+                proxy_cfg.github_mirror.trim()
+            }
+        );
+        let progress = |got: u64, total: Option<u64>| {
+            self.inner.lock().unwrap().progress = Some((got, total));
+        };
+        let stage = |s: String| self.set_stage(s);
+        let stopping = || self.shutting_down.load(Ordering::SeqCst);
+        let line = |l: &str| {
+            crate::log_info!("uv：{l}");
+            self.push_tail(l);
+        };
+        let hooks = crate::drivers::windows::Hooks {
+            progress: &progress,
+            stage: &stage,
+            stopping: &stopping,
+            line: &line,
+        };
+        crate::drivers::windows::ensure_installed(
+            &self.dir,
+            spec,
+            &eff,
+            &proxy_cfg.github_mirror,
+            &hooks,
+        )
+    }
+
     /// 启动驱动并看护：退出后重启一次，再退出就不可用。
-    async fn supervise(self: Arc<Self>, bin: PathBuf, args: Vec<String>) {
+    async fn supervise(
+        self: Arc<Self>,
+        bin: PathBuf,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    ) {
         let mut starts = 0u32;
         loop {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -477,7 +649,7 @@ impl DriverManager {
             }
             starts += 1;
             self.set_phase(Phase::Starting);
-            let reason = match self.spawn(&bin, &args).await {
+            let reason = match self.spawn(&bin, &args, &env).await {
                 Ok((mut child, kill_rx)) => {
                     self.set_phase(Phase::Ready);
                     crate::log_info!(
@@ -548,9 +720,11 @@ impl DriverManager {
         self: &Arc<Self>,
         bin: &Path,
         args: &[String],
+        env: &BTreeMap<String, String>,
     ) -> Result<(Child, oneshot::Receiver<()>), String> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
+            .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -749,7 +923,8 @@ impl DriverManager {
     }
 }
 
-fn exe_name(bin: &str) -> String {
+/// Windows 上补 `.exe`。
+pub fn exe_name(bin: &str) -> String {
     if cfg!(windows) && !bin.ends_with(".exe") {
         format!("{bin}.exe")
     } else {
@@ -774,13 +949,85 @@ mod tests {
         // #1990：已接入的驱动都写了 size
         assert_eq!(linux.size, Some(4_732_321));
         assert_eq!(linux.max_download_bytes(), 4_732_321);
+        // Windows：uv 锁定版本 + windows-mcp 锁定版本，Python 3.14，stdio
+        let win = &m["windows-x64"];
+        assert_eq!(win.driver, "windows-mcp");
+        assert!(win.is_uv_tool() && win.downloadable());
+        assert_eq!(win.package, "windows-mcp");
+        assert_eq!(win.python, "3.14");
+        assert!(exact_version(&win.version));
+        assert_eq!(win.args, vec!["serve", "--transport", "stdio"]);
+        let uv = win.uv.as_ref().unwrap();
+        assert!(uv.url.ends_with("/uv-x86_64-pc-windows-msvc.zip"));
+        assert!(uv.url.contains(&format!("/download/{}/", uv.version)));
+        assert_eq!(uv.bin, "uv");
+        assert_eq!(uv.max_download_bytes(), 15_809_813);
         assert_eq!(
-            m["windows-x64"].max_download_bytes(),
-            crate::download::DEFAULT_MAX_DOWNLOAD_BYTES
+            win.env.get("ANONYMIZED_TELEMETRY").map(String::as_str),
+            Some("false")
         );
-        assert!(!m["windows-x64"].downloadable());
-        assert_eq!(m["windows-x64"].driver, "windows-mcp");
-        assert!(!m["macos-arm64"].downloadable());
+        // macOS：Cua Driver 核心（CuaDriver.app），不含 AGPL 扩展
+        let mac = &m["macos-arm64"];
+        assert_eq!(mac.driver, "cua-driver");
+        assert!(mac.downloadable() && !mac.is_uv_tool());
+        assert_eq!(mac.args, vec!["mcp"]);
+        assert!(mac
+            .url
+            .contains(&format!("cua-driver-rs-v{}/", mac.version)));
+        assert!(mac.url.ends_with("-darwin-arm64-cli.tar.gz"));
+        assert!(mac.bin.ends_with("CuaDriver.app/Contents/MacOS/cua-driver"));
+        for s in [&mac.url, &mac.bin] {
+            assert!(!s.contains("perception") && !s.contains("som"), "{s}");
+        }
+        assert_eq!(mac.license, "MIT");
+        assert_eq!(mac.max_download_bytes(), 11_433_448);
+    }
+
+    #[test]
+    fn uv_tool_entries_validated() {
+        let good = format!(
+            "[windows-x64]\ndriver='windows-mcp'\ninstaller='uv-tool'\nversion='0.9.1'\npackage='windows-mcp'\npython='3.14'\nbin='windows-mcp'\n[windows-x64.uv]\nversion='0.14.0'\nurl='https://github.com/astral-sh/uv/releases/download/0.14.0/uv.zip'\nsha256='{}'\narchive='zip'\nbin='uv'\n",
+            "a".repeat(64)
+        );
+        assert!(parse_drivers(&good).is_ok());
+        for (from, to) in [
+            ("version='0.9.1'", "version='>=0.9'"),
+            ("version='0.14.0'", "version='*'"),
+            ("archive='zip'", "archive='tar.gz'"),
+            ("python='3.14'", "python=''"),
+            (
+                "https://github.com/astral-sh",
+                "https://example.com/astral-sh",
+            ),
+            ("bin='windows-mcp'", "bin='../windows-mcp'"),
+            ("installer='uv-tool'", "installer='pip'"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert!(parse_drivers(&bad).is_err(), "{from} -> {to}");
+        }
+        let no_uv = good.split("[windows-x64.uv]").next().unwrap().to_string();
+        // 没有 uv 段：视为未接入（不能下载），不报错
+        assert!(!parse_drivers(&no_uv).unwrap()["windows-x64"].downloadable());
+    }
+
+    #[test]
+    fn rel_paths_and_versions() {
+        assert!(safe_rel_path("a/CuaDriver.app/Contents/MacOS/cua-driver"));
+        for bad in [
+            "",
+            "/bin/sh",
+            "a/../b",
+            "..",
+            "C:\\x",
+            "\\\\host\\x",
+            "a//b",
+        ] {
+            assert!(!safe_rel_path(bad), "{bad}");
+        }
+        assert!(exact_version("0.89.0") && exact_version("v1.4.1") && exact_version("1.0.0rc1"));
+        for bad in ["", ">=1", "1.*", "~1.2", "1.2,<2", "^1"] {
+            assert!(!exact_version(bad), "{bad}");
+        }
     }
 
     #[test]

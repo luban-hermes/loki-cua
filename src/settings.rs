@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+pub mod permissions;
+
 pub const SETTINGS_HTML: &str = include_str!("../assets/settings.html");
 pub const CSRF_HEADER: &str = "x-loki-cua";
 
@@ -167,6 +169,8 @@ pub fn api_router(app: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/audit", get(audit_list))
         .route("/audit/export", get(audit_export))
         .route("/driver/retry", post(driver_retry))
+        .route("/permissions", get(permissions::get_permissions))
+        .route("/permissions/open", post(permissions::open_settings))
         .layer(middleware::from_fn_with_state(app, guard_api))
 }
 
@@ -198,6 +202,7 @@ async fn state(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "version": crate::VERSION,
         "platform": crate::driver::current_platform(),
+        "permissions_supported": permissions::supported(),
         "data_dir": st.paths.root.display().to_string(),
         "driver": st.driver.status(),
         "listen": {"addr": st.listen.ip().to_string(), "port": st.listen.port()},

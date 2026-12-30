@@ -64,6 +64,17 @@
     <div id="driverExtra"></div>
   </section>
 
+  <section id="secPerm" style="display:none">
+    <h2>macOS 授权</h2>
+    <div class="grid">
+      <div>辅助功能</div><div><span id="permAx">—</span> <button id="btnPermAx">打开系统设置</button></div>
+      <div>屏幕录制</div><div><span id="permSr">—</span> <button id="btnPermSr">打开系统设置</button></div>
+    </div>
+    <div class="row"><button id="btnPermRefresh">刷新授权状态</button><span id="permMsg"></span></div>
+    <p class="note" id="permDetail"></p>
+    <p class="note">Cua Driver 需要这两项授权才能操作和截取桌面。在「系统设置 › 隐私与安全性」里给 <b>CuaDriver</b> 打开「辅助功能」和「屏幕录制」，然后重启插件（点右上角「停止并断开所有连接」，再在 Loki 里启动）。</p>
+  </section>
+
   <section id="secTokens">
     <h2>令牌</h2>
     <div id="pending"></div>
@@ -157,6 +168,19 @@ function showSecret(name, token, ackable) {
   $("pending").appendChild(box);
 }
 
+let permTick = 0, lastDriverState = "";
+function permBadge(v) { return v === true ? '<span class="badge ready">已授权</span>' : v === false ? '<span class="badge error">未授权</span>' : '<span class="badge">未知</span>'; }
+async function loadPerm() {
+  let p; try { p = await api("GET", "/api/settings/permissions"); } catch (e) { $("permDetail").textContent = "读取授权状态失败：" + e.message; return; }
+  if (!p.supported) return;
+  $("permAx").innerHTML = permBadge(p.accessibility);
+  $("permSr").innerHTML = permBadge(p.screen_recording);
+  $("permDetail").textContent = p.detail || "";
+}
+async function openPane(pane) { try { await api("POST", "/api/settings/permissions/open", { pane }); flash($("permMsg"), "已打开系统设置", true); } catch (e) { flash($("permMsg"), e.message, false); } }
+$("btnPermAx").onclick = () => openPane("accessibility");
+$("btnPermSr").onclick = () => openPane("screen_recording");
+$("btnPermRefresh").onclick = () => loadPerm();
 async function load() {
   let s;
   try { s = await api("GET", "/api/settings/state"); } catch (e) { $("globalMsg").innerHTML = '<div class="warnbox err">读取状态失败：' + esc(e.message) + '</div>'; return; }
@@ -171,9 +195,15 @@ async function load() {
   $("stDriverState").innerHTML = st;
   let extra = "";
   if (d.can_retry) extra += '<div class="row"><button id="btnRetry">重新下载 / 启动驱动</button></div>';
-  if (d.state === "error" && d.stderr_tail && d.stderr_tail.length) extra += '<div class="muted">驱动最后输出：</div><pre class="tail">' + esc(d.stderr_tail.join("\n")) + '</pre>';
+  if ((d.state === "error" || d.state === "downloading") && d.stderr_tail && d.stderr_tail.length) extra += '<div class="muted">' + (d.state === "error" ? "驱动最后输出：" : "安装输出：") + '</div><pre class="tail">' + esc(d.stderr_tail.join("\n")) + '</pre>';
   $("driverExtra").innerHTML = extra;
   if ($("btnRetry")) $("btnRetry").onclick = async () => { try { await api("POST", "/api/settings/driver/retry"); load(); } catch (e) { alert(e.message); } };
+  if (s.permissions_supported) {
+    $("secPerm").style.display = "";
+    if (permTick % 5 === 0 || (d.state === "ready" && lastDriverState !== "ready")) loadPerm();
+    permTick++;
+  }
+  lastDriverState = d.state;
   $("stListen").textContent = s.listen.addr + ":" + s.listen.port;
   const host = (s.listen.addr === "0.0.0.0" || s.listen.addr === "::") ? (s.lan_ips[0] || "127.0.0.1") : s.listen.addr;
   const hostFmt = host.includes(":") ? "[" + host + "]" : host;
