@@ -9,6 +9,7 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
 > ⚠️ **安全提示 / Security**
 > - 插件**默认监听所有网卡**（`0.0.0.0:18780`）。同一网络里任何拿到令牌的人都能操作这台电脑的桌面（整台电脑，不分应用）。
 > - **像保管密码一样保管令牌**；不用的令牌及时删除，怀疑泄露就重置。
+> - 驱动的工具能做的事很多：Windows 上 Windows-MCP 还带 `PowerShell`、`FileSystem`、`Registry` 等工具，拿到令牌就能以当前用户身份在这台电脑上执行命令、读写文件。
 > - 按需在设置页填写 **IP 白名单**（CIDR，每行一个），或把监听地址改成 `127.0.0.1` 只允许本机。
 > - 设置页、`/shutdown` 只接受本机（127.0.0.1 / ::1）访问，不需要令牌。
 >
@@ -22,17 +23,34 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
 
 | 系统 | 驱动 | 许可 | 状态 |
 |---|---|---|---|
-| Linux（Ubuntu 24.04+，X11 / Wayland，x86_64） | [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) `agent-desktop mcp` | Apache-2.0 | ✅ 本版本已接入 |
-| Windows 10 1809+ / Server 2019+ | [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)（经 [uv](https://github.com/astral-sh/uv) 安装） | MIT | 后续版本 |
-| macOS 13+（Apple Silicon） | [trycua/cua](https://github.com/trycua/cua) 的 Cua Driver（只装核心） | MIT | 后续版本 |
-
-尚未接入驱动的系统上插件照常启动，`/healthz` 的 `driver_state` 为 `error`。
+| Linux（Ubuntu 24.04+，X11 / Wayland，x86_64） | [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) v1.4.1，`agent-desktop mcp` | Apache-2.0 |
+| Windows 10 1809+ / Server 2019+（x64） | [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 0.9.1（经 [uv](https://github.com/astral-sh/uv) 0.14.0 安装，Python 3.14），`windows-mcp serve --transport stdio` | MIT（uv：MIT OR Apache-2.0） |
+| macOS 13+（Apple Silicon） | [trycua/cua](https://github.com/trycua/cua) 的 Cua Driver 0.89.0（只装核心 `CuaDriver.app`），`cua-driver mcp` | MIT |
 
 - 首次 `serve` 时下载驱动到数据目录的 `drivers/`，核对 SHA-256，不一致就删掉并报错。
 - 多个远程连接同时调用 `tools/call` 时按到达顺序排队、一次只执行一个（桌面只有一套鼠标键盘）；排队超过 120 秒返回 `queue_timeout`（HTTP 503）。
 - 驱动进程退出会自动重启一次，再退出则 `/mcp` 返回 `driver_unavailable`（HTTP 503），设置页显示原因并可手动重试。
 - 没有桌面会话（Linux 没有 `DISPLAY` 和 `WAYLAND_DISPLAY`；Windows 在 session 0）时不启动驱动，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
 - Linux Wayland：遇到系统授权弹窗（portal）时需要在这台电脑上点同意。
+- 两个驱动默认开启的匿名使用统计，插件启动驱动时关掉（Windows-MCP `ANONYMIZED_TELEMETRY=false`，Cua Driver `CUA_DRIVER_RS_TELEMETRY_ENABLED=false`，见 `drivers.toml` 的 `env`）。
+
+### Windows
+
+- 首次 `serve`：先下载锁定版本的 uv（`uv-x86_64-pc-windows-msvc.zip`，核对 SHA-256），再 `uv tool install windows-mcp==0.9.1 --python 3.14`。
+  Python 3.14 由 uv 下载管理，首次约百 MB，慢网要几分钟，期间 `driver_state` 为 `downloading`，设置页显示当前步骤和 uv 的输出。
+- uv、windows-mcp、Python、uv 缓存全部装在数据目录的 `drivers/` 下（`UV_TOOL_DIR`、`UV_TOOL_BIN_DIR`、`UV_PYTHON_INSTALL_DIR`、`UV_PYTHON_BIN_DIR`、`UV_CACHE_DIR`），
+  不改 PATH、不写注册表、不读用户的 uv 配置，不影响这台电脑上已有的 Python / uv。依赖只取 `drivers.toml` 里 `exclude_newer` 以前发布的版本，每次装出来一样。
+- 下载代理（见下文）同样传给 uv（`HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`），PyPI 下载也走它；GitHub 镜像前缀同时用于 uv 本身和 Python 的下载（`UV_PYTHON_INSTALL_MIRROR`）。
+- 插件要在**已登录的桌面会话**里运行。以服务或 SYSTEM 计划任务方式运行时进程在 session 0，没有桌面，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
+- **以管理员身份运行的窗口操作不了**：插件和驱动以普通权限运行，Windows 不允许普通权限的程序操作管理员窗口（UIPI，系统限制）。插件不会提权。
+
+### macOS
+
+- 下载 Cua Driver 的核心包（`cua-driver-rs-0.89.0-darwin-arm64-cli.tar.gz`，内含上游签名公证的 `CuaDriver.app`），核对 SHA-256 后运行包内的 `cua-driver mcp`。
+  不装可选的视觉扩展 `cua-perception`、`cua-som`（AGPL）。
+- Cua Driver 需要「辅助功能」和「屏幕录制」两项授权。设置页「macOS 授权」一节显示两项状态（问驱动自己的只读工具 `check_permissions`，不弹窗），
+  并有按钮打开「系统设置 › 隐私与安全性」的对应面板。授权对象是 **CuaDriver**；改了授权后要重启插件。
+- 暂不做代码签名（插件本身）；macOS 上尚未做实机验收。
 
 ### 已知限制 / Known limitations
 
@@ -89,8 +107,8 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
   --header "Authorization: Bearer <令牌>" --method tools/list
 ```
 
-`tools/list` 返回的就是驱动的工具列表（Linux 上为 agent-desktop 的 `desktop_snapshot`、`desktop_screenshot`、`desktop_click`、`desktop_type`、`desktop_launch` 等），
-`tools/call` 原样转给驱动。
+`tools/list` 返回的就是驱动的工具列表（Linux 上为 agent-desktop 的 `desktop_snapshot`、`desktop_screenshot`、`desktop_click`、`desktop_type`、`desktop_launch` 等；
+Windows 上为 Windows-MCP 的 `Snapshot`、`Screenshot`、`Click`、`Type`、`App` 等；macOS 上为 Cua Driver 的工具），`tools/call` 原样转给驱动。
 
 ## 接口 / Endpoints
 
@@ -121,15 +139,15 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 
 ## 下载代理 / Download proxy
 
-下载驱动时使用（不影响 Loki 本身）：
+下载驱动时使用（不影响 Loki 本身；Windows 上同时传给 uv，下载 Python 和 PyPI 包也走它）：
 
 - **自动识别系统代理**（默认）：Windows 读系统代理设置（含 PAC、自动检测）；macOS 读系统网络代理设置；Linux 读 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 和桌面代理设置（GNOME、KDE）。
 - **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@192.0.2.1:1080`。不支持 `https://` 代理地址（到代理本身走 TLS 的那种）；访问 HTTPS 网站的代理也写 `http://`。
 - 设置页回显的手动地址里用户名密码打码为 `***`。只改了协议时沿用原账号；改了主机或端口要重新填写用户名密码（返回 422 `proxy_credentials_required`），不会把原账号发给新地址。
 - 环境变量方式不处理 `NO_PROXY`（只用来下载 GitHub 上的驱动）。
 - **不用代理**。
-- 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前。
-- 下载大小有上限：`drivers.toml` 里每个驱动写了下载包的 `size`，已下载的字节数超过它就立刻中止并删掉临时文件（没写的按 512 MB），不等下完再核对 SHA-256。
+- 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前（Windows 上也用于 uv 下载 Python：`UV_PYTHON_INSTALL_MIRROR`）。
+- 下载大小有上限：`drivers.toml` 里每个驱动写了下载包的 `size`（Windows 上 uv 的 zip 也有），已下载的字节数超过它就立刻中止并删掉临时文件（没写的按 512 MB），不等下完再核对 SHA-256。uv 自己下载的 Python 和 PyPI 包由 uv 按其索引的哈希核对。
 
 ## 开发 / Development
 
