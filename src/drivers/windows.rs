@@ -1343,6 +1343,7 @@ pub(crate) mod tests {
 
     /// 假 uv（shell 脚本）：`venv` 建目录，`pip install` 在 venv 里放驱动入口；参数、环境、清单内容记到缓存目录。
     /// `FAKE_UV_MISMATCH` 非空时 `pip install` 像真 uv 一样报那个包哈希不符并退出 1（之前先往 venv 写点东西，模拟半装）。
+    #[cfg(unix)]
     const FAKE_UV: &[u8] = br#"#!/bin/sh
 env > "$UV_CACHE_DIR/env.txt"
 echo "$@" >> "$UV_CACHE_DIR/args.txt"
@@ -1372,6 +1373,7 @@ pip)
 esac
 "#;
 
+    #[cfg(unix)]
     fn fake_uv_spec() -> DriverSpec {
         use sha2::{Digest, Sha256};
         let z = make_zip(&[("uvx", b"no", true), ("uv", FAKE_UV, true)]);
@@ -1381,6 +1383,7 @@ esac
         s
     }
 
+    #[cfg(unix)]
     fn fake_lock(s: &DriverSpec) -> String {
         test_lock(
             s,

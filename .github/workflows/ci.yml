@@ -39,6 +39,27 @@ jobs:
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: 真 uv 测试用的 uv 0.14.0（核对 SHA-256）与 Python
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in
+            linux-x64) A=uv-x86_64-unknown-linux-gnu.tar.gz; S=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+            windows-x64) A=uv-x86_64-pc-windows-msvc.zip; S=4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f ;;
+            macos-arm64) A=uv-aarch64-apple-darwin.tar.gz; S=9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1 ;;
+          esac
+          D="$RUNNER_TEMP/uv-test"; mkdir -p "$D"; cd "$D"
+          curl -fsSL -o "$A" "https://github.com/astral-sh/uv/releases/download/0.14.0/$A"
+          GOT=$( (sha256sum "$A" 2>/dev/null || shasum -a 256 "$A") | cut -d' ' -f1)
+          test "$GOT" = "$S" || { echo "::error::$A SHA-256 不一致：$GOT"; exit 1; }
+          if [ "${{ matrix.platform }}" = windows-x64 ]; then
+            7z e -y "$A" uv.exe > /dev/null
+            UV=$(cygpath -w "$D/uv.exe"); PY=$(cygpath -w "$(command -v python)")
+          else
+            tar xzf "$A"; UV="$D/${A%.tar.gz}/uv"; PY=$(command -v python3)
+          fi
+          "$UV" --version; "$PY" --version
+          echo "LOKI_CUA_TEST_UV=$UV" >> "$GITHUB_ENV"
+          echo "LOKI_CUA_TEST_PYTHON=$PY" >> "$GITHUB_ENV"
       - name: 测试
         run: cargo test --locked
       - name: 发布清单自检
@@ -57,7 +78,7 @@ jobs:
           name: loki-cua-${{ matrix.platform }}-${{ github.sha }}
           path: target/release/loki-cua${{ matrix.platform == 'windows-x64' && '.exe' || '' }}
           retention-days: 7
-      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 安装途中停止不残留进程
+      - name: 冒烟：serve 能起，/healthz 报本系统的驱动，不是「未接入」；macOS 下载完核对包内 cua-driver 0.89.0、不拉 /Applications 的副本、停止后 daemon 不残留；Windows 安装途中停止不残留进程、再启动从零按锁定清单装完
         if: matrix.platform != 'linux-x64'
         shell: bash
         run: |
@@ -109,6 +130,33 @@ jobs:
           else
             # 停止后数据目录下的程序（uv、Python、windows-mcp）都没有在运行
             W=$(cygpath -w "$D")
+            LEFT=$(powershell -NoProfile -Command "Get-Process | Where-Object { \$_.Path -and \$_.Path.StartsWith('$W', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { \"\$(\$_.Id) \$(\$_.Path)\" }")
+            echo "残留：${LEFT:-无}"
+            test -z "$LEFT"
+            # 停止时未装完的驱动目录已删掉（不留半装状态）
+            R="$D/drivers/windows-mcp/0.9.1"
+            if [ -e "$R/.installed" ]; then fail "安装途中停止后留下了安装标记"; fi
+            # #2011：再启动，从零按内置锁定清单装完（uv pip install --require-hashes）
+            LOKI_CUA_DATA_DIR="$D" "$BIN" serve > "$D/out2.txt" 2>&1 &
+            PID=$!
+            for i in $(seq 1 30); do curl -s http://127.0.0.1:18799/healthz > /dev/null && break; sleep 1; done
+            for i in $(seq 1 900); do S=$(st); echo "$S" | grep -q '"state":"downloading"' || break; sleep 1; done
+            echo "$S"
+            curl -s -X POST http://127.0.0.1:18799/shutdown
+            wait $PID; echo "exit=$?"
+            echo "--- out2.txt"; cat "$D/out2.txt"
+            if echo "$S" | grep -q '"reason_code":"download_failed"'; then fail "按锁定清单安装失败"; fi
+            test -f "$R/.installed"
+            grep -q 'lock sha256:' "$R/.installed"
+            test -f "$R/venv/Scripts/windows-mcp.exe"
+            cmp "$R/requirements.lock.txt" locks/windows-x64.txt
+            grep -q '哈希全部核对' "$D/out2.txt" "$D"/loki-cua.log* 2>/dev/null
+            # 装上的包与锁定清单逐个一致（名字按 PEP 503 规范化）
+            norm() { tr -d '\r' | awk -F'==' '{n=tolower($1); gsub(/[-_.]+/, "-", n); print n "==" $2}'; }
+            grep -E '^[A-Za-z0-9]' locks/windows-x64.txt | cut -d' ' -f1 | norm | sort > "$D/want.txt"
+            "$D/drivers/uv/0.14.0/uv.exe" pip freeze --python "$R/venv/Scripts/python.exe" | norm | sort > "$D/got.txt"
+            wc -l < "$D/want.txt"
+            diff "$D/want.txt" "$D/got.txt" || fail "装上的包与锁定清单不一致"
             LEFT=$(powershell -NoProfile -Command "Get-Process | Where-Object { \$_.Path -and \$_.Path.StartsWith('$W', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { \"\$(\$_.Id) \$(\$_.Path)\" }")
             echo "残留：${LEFT:-无}"
             test -z "$LEFT"

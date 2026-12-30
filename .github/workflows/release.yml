@@ -55,7 +55,9 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md pkg/
           "pkg/${{ matrix.exe }}" version
           if [ "${{ matrix.platform }}" = "windows-x64" ]; then
-            (cd pkg && 7z a -tzip "../dist/$ASSET" "${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md)
+            # windows-mcp 及全部依赖的哈希锁定清单（与编进程序的那份相同，供核对，#2011）
+            cp locks/windows-x64.txt pkg/windows-mcp.lock.txt
+            (cd pkg && 7z a -tzip "../dist/$ASSET" "${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md windows-mcp.lock.txt)
           else
             tar -C pkg -czf "dist/$ASSET" "${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md
           fi

@@ -1,0 +1,2 @@
+# 锁定清单按 LF 检出（编进插件、单测按字节核对开头，Windows 上不能被转成 CRLF）
+locks/*.txt text eol=lf
