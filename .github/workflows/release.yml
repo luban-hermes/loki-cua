@@ -1,0 +1,93 @@
+name: release
+
+# 推 v* 标签：三端编译，发 Release（R14-23）。
+# 附件：loki-cua-<标签>-windows-x64.zip、loki-cua-<标签>-linux-x64.tar.gz、
+#       loki-cua-<标签>-macos-arm64.tar.gz、loki-plugin.json、SHA256SUMS。
+# 压缩包根目录直接是可执行文件和 LICENSE、THIRD-PARTY-NOTICES.md。暂不做代码签名。
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            target: x86_64-pc-windows-msvc
+            exe: loki-cua.exe
+          - os: ubuntu-24.04
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+            exe: loki-cua
+          - os: macos-latest
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+            exe: loki-cua
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 工具链
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: 核对标签与版本、生成清单
+        shell: bash
+        run: |
+          cargo run --quiet --locked --example release -- manifest "$GITHUB_REF_NAME" > loki-plugin.json
+          cargo run --quiet --locked --example release -- check loki-plugin.json
+          echo "ASSET=$(cargo run --quiet --locked --example release -- asset-name "$GITHUB_REF_NAME" ${{ matrix.platform }})" >> "$GITHUB_ENV"
+      - name: 编译
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: 打包
+        shell: bash
+        run: |
+          mkdir -p pkg dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md pkg/
+          "pkg/${{ matrix.exe }}" version
+          if [ "${{ matrix.platform }}" = "windows-x64" ]; then
+            (cd pkg && 7z a -tzip "../dist/$ASSET" "${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md)
+          else
+            tar -C pkg -czf "dist/$ASSET" "${{ matrix.exe }}" LICENSE THIRD-PARTY-NOTICES.md
+          fi
+          if [ "${{ matrix.platform }}" = "linux-x64" ]; then cp loki-plugin.json dist/; fi
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          test -f loki-plugin.json
+          test "$(ls loki-cua-* | wc -l)" = 3
+          sha256sum loki-cua-* loki-plugin.json > SHA256SUMS
+          cat SHA256SUMS
+      - name: 发 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRE=""
+          case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" $PRE \
+            --notes "Loki CUA 插件 $GITHUB_REF_NAME。附件说明与校验见 README；SHA256SUMS 列出全部附件的 SHA-256。"

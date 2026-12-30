@@ -1,0 +1,49 @@
+[package]
+name = "loki-cua"
+version = "0.1.0-rc.1"
+edition = "2021"
+license = "MIT"
+description = "Loki CUA plugin: lets remote AI agents operate this computer's desktop over MCP, with tokens, IP allowlist and audit."
+repository = "https://github.com/luban-hermes/loki-cua"
+publish = false
+
+[lib]
+name = "loki_cua"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loki-cua"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sha2 = "0.10"
+subtle = "2"
+base64 = "0.22"
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ipnet = "2"
+if-addrs = "0.13"
+ureq = { version = "2", default-features = false, features = ["tls", "socks-proxy"] }
+flate2 = "1"
+tar = "0.4"
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Memory"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
