@@ -5,7 +5,11 @@ use crate::auth;
 use crate::config::{now_iso, Config, TokenEntry};
 use crate::driver::DriverManager;
 use crate::paths::DataPaths;
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -133,11 +137,54 @@ pub struct ServeOptions {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/mcp", any(crate::mcp::handle))
         .route("/settings", get(crate::settings::page))
         .route("/shutdown", post(crate::settings::shutdown))
         .nest("/api/settings", crate::settings::api_router(state.clone()))
+        // 只作用于上面这些路由（及 404）；/mcp 自己按上限读请求体并记审计，加在 layer 之后
+        .layer(middleware::from_fn(read_body_first))
+        .route("/mcp", any(crate::mcp::handle))
         .with_state(state)
+}
+
+/// 设置页、`/shutdown`、`/api/settings/*` 的请求体上限（字节），和 `/mcp` 相同。
+pub const MAX_BODY_BYTES: usize = crate::mcp::MAX_BODY_BYTES;
+
+/// 先把请求体读完（不超过 [`MAX_BODY_BYTES`]），再交给后面的本机来源校验和处理函数（#2001）。
+///
+/// 校验不过（403 跨站 / 非本机 / 缺自定义头）、内容类型不对（415）等分支不读请求体就回包时，
+/// hyper 只试读一次请求体，没读到就关连接；请求体晚到时本端内核回 RST。macOS 上客户端（ureq）
+/// 每次读响应前都会 setsockopt 设读超时，连接已被重置时返回 EINVAL（os error 22），
+/// 已到的响应头也读不出来。先读完再回包，连接保持一致，keep-alive 也能接着用。
+/// 超过上限或读失败时回 413 / 400 并带 `Connection: close`（这时只能断开）。
+async fn read_body_first(req: Request, next: Next) -> Response {
+    // 声明的长度已超上限：不等请求体，直接回 413
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return close_with(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    }
+    let (parts, body) = req.into_parts();
+    match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Err(e) if crate::mcp::is_length_limit(&e) => {
+            close_with(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+        }
+        Err(_) => close_with(StatusCode::BAD_REQUEST, "body_read_error"),
+    }
+}
+
+/// 请求体没读完就回包：带 `Connection: close`，回完即断开。
+fn close_with(status: StatusCode, code: &str) -> Response {
+    let mut r = (status, Json(json!({"error": code}))).into_response();
+    r.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    r
 }
 
 async fn healthz(State(st): State<Arc<AppState>>) -> Json<Value> {
