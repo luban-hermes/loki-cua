@@ -478,7 +478,6 @@ fn u32le(b: &[u8], i: usize) -> u32 {
 pub(crate) mod tests {
     use super::*;
     use crate::driver::UvSpec;
-    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
 
     /// 测试用：写一个 zip（每项 (名称, 内容, 是否 deflate)）。
@@ -809,6 +808,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn uv_tool_install_flow_with_fake_uv() {
+        use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
         let script = br#"#!/bin/sh
 env > "$UV_CACHE_DIR/env.txt"
@@ -889,6 +889,7 @@ chmod +x "$UV_TOOL_BIN_DIR/windows-mcp"
     #[cfg(unix)]
     #[test]
     fn uv_failure_reported() {
+        use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
         let script = b"#!/bin/sh\necho 'error: Failed to fetch: https://pypi.org/simple/windows-mcp/' >&2\nexit 2\n";
         let z = make_zip(&[("uv", script, true)]);
