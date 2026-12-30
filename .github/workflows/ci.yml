@@ -57,3 +57,20 @@ jobs:
           name: loki-cua-linux-x64-${{ github.sha }}
           path: target/release/loki-cua
           retention-days: 7
+      - name: 冒烟：serve 能起，未接驱动的系统 /healthz 为 driver_state=error
+        if: matrix.platform != 'linux-x64'
+        shell: bash
+        run: |
+          cargo build --locked
+          D="$RUNNER_TEMP/smoke"; mkdir -p "$D"
+          printf 'listen_addr = "127.0.0.1"\nport = 18799\n' > "$D/config.toml"
+          BIN=target/debug/loki-cua; [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          LOKI_CUA_DATA_DIR="$D" "$BIN" serve > "$D/out.txt" 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do H=$(curl -s http://127.0.0.1:18799/healthz) && break; sleep 1; done
+          echo "$H"
+          echo "$H" | grep -q '"driver_state":"error"'
+          test -f "$D/runtime.json"
+          curl -s -X POST http://127.0.0.1:18799/shutdown
+          wait $PID; echo "exit=$?"
+          test ! -f "$D/runtime.json"
