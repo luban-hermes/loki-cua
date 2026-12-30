@@ -122,7 +122,7 @@ impl Allowlist {
     }
 }
 
-/// `::ffff:10.0.0.0/104` 这类映射网段转成 IPv4 网段，便于与还原后的地址比较。
+/// `::ffff:192.0.2.0/120` 这类映射网段转成 IPv4 网段，便于与还原后的地址比较。
 fn normalize_net(net: IpNet) -> IpNet {
     if let IpNet::V6(v6) = net {
         if let Some(v4) = v6.addr().to_ipv4_mapped() {
@@ -227,14 +227,14 @@ mod tests {
 
     #[test]
     fn ipv4_cidr() {
-        let a = Allowlist::parse(&["10.0.0.0/8", "192.168.1.0/24"]).unwrap();
-        assert!(a.allows(ip("10.1.2.3")));
-        assert!(a.allows(ip("192.168.1.255")));
-        assert!(!a.allows(ip("192.168.2.1")));
+        let a = Allowlist::parse(&["198.51.100.0/24", "192.0.2.0/24"]).unwrap();
+        assert!(a.allows(ip("198.51.100.3")));
+        assert!(a.allows(ip("192.0.2.255")));
+        assert!(!a.allows(ip("203.0.113.1")));
         assert!(!a.allows(ip("11.0.0.1")));
         assert!(!a.allows(ip("127.0.0.1")));
         // IPv4 映射的 IPv6 来源（双栈监听时）按 IPv4 判断
-        assert!(a.allows(ip("::ffff:10.9.9.9")));
+        assert!(a.allows(ip("::ffff:198.51.100.9")));
         assert!(!a.allows(ip("::ffff:11.9.9.9")));
         // IPv6 来源不匹配 IPv4 网段
         assert!(!a.allows(ip("2001:db8::1")));
@@ -247,23 +247,23 @@ mod tests {
         assert!(a.allows(ip("fe80::1")));
         assert!(!a.allows(ip("2001:db9::1")));
         assert!(!a.allows(ip("::1")));
-        assert!(!a.allows(ip("10.0.0.1")));
+        assert!(!a.allows(ip("192.0.2.1")));
     }
 
     #[test]
     fn single_ip_and_host_bits() {
-        let a = Allowlist::parse(&["100.64.1.2", "::1", "192.168.1.77/24"]).unwrap();
-        assert!(a.allows(ip("100.64.1.2")));
-        assert!(!a.allows(ip("100.64.1.3")));
+        let a = Allowlist::parse(&["203.0.113.2", "::1", "192.0.2.77/24"]).unwrap();
+        assert!(a.allows(ip("203.0.113.2")));
+        assert!(!a.allows(ip("203.0.113.3")));
         assert!(a.allows(ip("::1")));
         // 主机位不为零的 CIDR 按网段处理
-        assert!(a.allows(ip("192.168.1.1")));
+        assert!(a.allows(ip("192.0.2.1")));
     }
 
     #[test]
     fn mapped_v6_net_and_all() {
-        let a = Allowlist::parse(&["::ffff:10.0.0.0/104"]).unwrap();
-        assert!(a.allows(ip("10.2.3.4")));
+        let a = Allowlist::parse(&["::ffff:192.0.2.0/120"]).unwrap();
+        assert!(a.allows(ip("192.0.2.4")));
         assert!(!a.allows(ip("11.2.3.4")));
         let all4 = Allowlist::parse(&["0.0.0.0/0"]).unwrap();
         assert!(all4.allows(ip("1.2.3.4")));
@@ -275,8 +275,8 @@ mod tests {
     #[test]
     fn invalid_lines_reported() {
         assert_eq!(
-            Allowlist::parse(&["10.0.0.0/8", "10.0.0.0/33"]).unwrap_err(),
-            "10.0.0.0/33"
+            Allowlist::parse(&["192.0.2.0/24", "192.0.2.0/33"]).unwrap_err(),
+            "192.0.2.0/33"
         );
         assert_eq!(Allowlist::parse(&["abc"]).unwrap_err(), "abc");
         assert_eq!(
@@ -292,9 +292,9 @@ mod tests {
         assert!(is_loopback(ip("127.1.2.3")));
         assert!(is_loopback(ip("::1")));
         assert!(is_loopback(ip("::ffff:127.0.0.1")));
-        assert!(!is_loopback(ip("10.0.0.1")));
+        assert!(!is_loopback(ip("192.0.2.1")));
         assert!(!is_loopback(ip("0.0.0.0")));
-        assert!(!is_loopback(ip("::ffff:10.0.0.1")));
+        assert!(!is_loopback(ip("::ffff:192.0.2.1")));
         assert!(!is_loopback(ip("fe80::1")));
     }
 }

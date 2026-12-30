@@ -35,7 +35,7 @@ pub fn validate_manual_url(url: &str) -> Result<(), String> {
     let hostport = hostport.trim_end_matches('/');
     let (host, port) = hostport
         .rsplit_once(':')
-        .ok_or_else(|| "代理地址要带端口，如 http://10.0.0.1:8080".to_string())?;
+        .ok_or_else(|| "代理地址要带端口，如 http://192.0.2.1:8080".to_string())?;
     if host.is_empty() || host.contains('/') {
         return Err("代理地址缺少主机名".into());
     }
@@ -447,16 +447,16 @@ mod tests {
     #[test]
     fn env_order_and_scheme() {
         let env: HashMap<&str, &str> = [
-            ("HTTP_PROXY", "10.0.0.1:8080"),
+            ("HTTP_PROXY", "192.0.2.1:8080"),
             ("https_proxy", "http://p:3128"),
         ]
         .into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
         assert_eq!(d.url.as_deref(), Some("http://p:3128"));
         assert_eq!(d.source, "环境变量 https_proxy");
-        let env: HashMap<&str, &str> = [("HTTP_PROXY", "10.0.0.1:8080")].into();
+        let env: HashMap<&str, &str> = [("HTTP_PROXY", "192.0.2.1:8080")].into();
         let d = from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
-        assert_eq!(d.url.as_deref(), Some("http://10.0.0.1:8080"));
+        assert_eq!(d.url.as_deref(), Some("http://192.0.2.1:8080"));
         let env: HashMap<&str, &str> = [
             ("ALL_PROXY", "socks5://127.0.0.1:1080"),
             ("HTTP_PROXY", "x:1"),
@@ -523,10 +523,10 @@ mod tests {
             Some("http://127.0.0.1:7891")
         );
         let t =
-            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 10.1.1.1\n}\n";
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 198.51.100.1\n}\n";
         assert_eq!(
             from_scutil(t).unwrap().url.as_deref(),
-            Some("socks5://10.1.1.1:1080")
+            Some("socks5://198.51.100.1:1080")
         );
         let t = "<dictionary> {\n  HTTPEnable : 0\n}\n";
         assert!(from_scutil(t).is_none());
@@ -562,11 +562,11 @@ mod tests {
 
     #[test]
     fn manual_validation_and_mask() {
-        assert!(validate_manual_url("http://10.0.0.1:8080").is_ok());
-        assert!(validate_manual_url("socks5://u:p@10.0.0.1:1080").is_ok());
+        assert!(validate_manual_url("http://192.0.2.1:8080").is_ok());
+        assert!(validate_manual_url("socks5://u:p@192.0.2.1:1080").is_ok());
         assert!(validate_manual_url("socks5h://[::1]:1080").is_ok());
-        assert!(validate_manual_url("10.0.0.1:8080").is_err());
-        assert!(validate_manual_url("http://10.0.0.1").is_err());
+        assert!(validate_manual_url("192.0.2.1:8080").is_err());
+        assert!(validate_manual_url("http://192.0.2.1").is_err());
         assert!(validate_manual_url("http://:80").is_err());
         assert!(validate_manual_url("ftp://a:1").is_err());
         assert!(validate_manual_url("http://a:99999").is_err());

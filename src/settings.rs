@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn loopback_only() {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
-        let lan: IpAddr = "10.0.0.5".parse().unwrap();
+        let lan: IpAddr = "192.0.2.5".parse().unwrap();
         let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
         let v6: IpAddr = "::1".parse().unwrap();
         assert!(check_local(lo, &hm(&[("host", "127.0.0.1:18780")]), false).is_ok());
@@ -482,7 +482,7 @@ mod tests {
             Err("forbidden_non_loopback")
         );
         assert_eq!(
-            check_local("::ffff:10.0.0.5".parse().unwrap(), &HeaderMap::new(), false),
+            check_local("::ffff:192.0.2.5".parse().unwrap(), &HeaderMap::new(), false),
             Err("forbidden_non_loopback")
         );
     }
@@ -498,7 +498,7 @@ mod tests {
             Err("forbidden_host")
         );
         assert_eq!(
-            check_local(lo, &hm(&[("host", "10.0.0.5:18780")]), false),
+            check_local(lo, &hm(&[("host", "192.0.2.5:18780")]), false),
             Err("forbidden_host")
         );
         assert!(check_local(

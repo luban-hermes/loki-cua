@@ -315,21 +315,21 @@ mod tests {
         let a = Audit::new(dir.path().join("audit"), 30);
         let now = Local::now();
         let yday = (now - chrono::Duration::days(1)).to_rfc3339();
-        assert!(a.write(&rec(&yday, "10.0.0.1", "默认", "desktop_click")));
+        assert!(a.write(&rec(&yday, "192.0.2.1", "默认", "desktop_click")));
         assert!(a.write(&rec(
             &now.to_rfc3339(),
-            "10.0.0.2",
+            "192.0.2.2",
             "同事",
             "desktop_screenshot"
         )));
-        assert!(a.write(&rec(&now.to_rfc3339(), "10.0.0.1", "", "")));
+        assert!(a.write(&rec(&now.to_rfc3339(), "192.0.2.1", "", "")));
         let all = a.recent(&AuditFilter::default(), 500);
         assert_eq!(all.len(), 3);
         // 新的在前
         assert_eq!(all[0]["token"], json!(""));
         assert_eq!(all[2]["tool"], json!("desktop_click"));
         let f = AuditFilter {
-            ip: "10.0.0.1".into(),
+            ip: "192.0.2.1".into(),
             ..Default::default()
         };
         assert_eq!(a.recent(&f, 500).len(), 2);

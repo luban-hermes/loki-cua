@@ -455,11 +455,11 @@ async fn allowlist_applies_to_mcp_only() {
     let s = start(Opts::default()).await;
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
     for (lines, expect) in [
-        (json!(["10.0.0.0/8"]), 403),
+        (json!(["192.0.2.0/24"]), 403),
         (json!(["2001:db8::/32", "::1/128"]), 403),
         (json!(["127.0.0.0/8"]), 200),
         (json!(["127.0.0.1"]), 200),
-        (json!(["10.0.0.0/8", "127.0.0.1/32"]), 200),
+        (json!(["192.0.2.0/24", "127.0.0.1/32"]), 200),
         (json!([]), 200),
     ] {
         let r = s
@@ -482,7 +482,7 @@ async fn allowlist_applies_to_mcp_only() {
         assert_eq!(s.api("GET", "/state", None).await.status, 200);
     }
     let r = s
-        .api("PUT", "/allowlist", Some(json!({"lines": ["10.0.0.0/33"]})))
+        .api("PUT", "/allowlist", Some(json!({"lines": ["192.0.2.0/33"]})))
         .await;
     assert_eq!(r.status, 422);
     assert_eq!(r.json()["error"], "invalid_cidr");
@@ -888,7 +888,7 @@ async fn audit_list_filter_export_and_retention() {
         .await
         .json();
     assert_eq!(f["items"].as_array().unwrap().len(), 2);
-    let f = s.api("GET", "/audit?ip=10.9.9.9", None).await.json();
+    let f = s.api("GET", "/audit?ip=198.51.100.9", None).await.json();
     assert_eq!(f["items"].as_array().unwrap().len(), 0);
     let r = s.api("GET", "/audit/export", None).await;
     assert_eq!(r.status, 200);
@@ -956,7 +956,7 @@ async fn proxy_and_listen_settings() {
         s.api(
             "PUT",
             "/proxy",
-            Some(json!({"mode": "manual", "manual_url": "10.0.0.1"}))
+            Some(json!({"mode": "manual", "manual_url": "192.0.2.1"}))
         )
         .await
         .status,

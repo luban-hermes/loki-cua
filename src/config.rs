@@ -21,7 +21,7 @@ pub enum ProxyMode {
 pub struct ProxyConfig {
     #[serde(default)]
     pub mode: ProxyMode,
-    /// 手动代理地址，如 `http://user:pass@10.0.0.1:8080`、`socks5://10.0.0.1:1080`
+    /// 手动代理地址，如 `http://user:pass@192.0.2.1:8080`、`socks5://192.0.2.1:1080`
     #[serde(default)]
     pub manual_url: String,
     /// GitHub 下载镜像前缀，如 `https://ghfast.top/`，只加在 github.com 的下载地址前
@@ -183,7 +183,7 @@ mod tests {
             sha256: crate::auth::hash_token("x"),
             created_at: now_iso(),
         });
-        c.ip_allowlist = vec!["10.0.0.0/8".into(), "2001:db8::/32".into()];
+        c.ip_allowlist = vec!["192.0.2.0/24".into(), "2001:db8::/32".into()];
         c.save(&p).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("[[tokens]]"));
@@ -214,7 +214,7 @@ mod tests {
         assert!(Config::parse("port = \"abc\"").is_err());
         assert!(Config::parse("port = 0").is_err());
         assert!(Config::parse("listen_addr = \"localhost\"").is_err());
-        assert!(Config::parse("ip_allowlist = [\"10.0.0.0/40\"]").is_err());
+        assert!(Config::parse("ip_allowlist = [\"192.0.2.0/40\"]").is_err());
         assert!(Config::parse("audit_retention_days = 0").is_err());
         assert!(Config::parse("audit_retention_days = 366").is_err());
         assert!(

@@ -75,7 +75,7 @@ loki-cua version
   "mcpServers": {
     "loki-cua": {
       "type": "http",
-      "url": "http://192.168.1.20:18780/mcp",
+      "url": "http://192.0.2.20:18780/mcp",
       "headers": { "Authorization": "Bearer <令牌>" }
     }
   }
@@ -85,7 +85,7 @@ loki-cua version
 用 MCP Inspector 命令行验证：
 
 ```bash
-npx @modelcontextprotocol/inspector --cli http://192.168.1.20:18780/mcp --transport http \
+npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transport http \
   --header "Authorization: Bearer <令牌>" --method tools/list
 ```
 
@@ -107,7 +107,7 @@ npx @modelcontextprotocol/inspector --cli http://192.168.1.20:18780/mcp --transp
 每个到达 `/mcp` 的请求（含被 401、403 拒绝的）记一行 JSON 到 `audit/YYYY-MM-DD.jsonl`（本机时区）：
 
 ```json
-{"time":"2026-12-30T15:04:05+09:00","ip":"192.168.1.30","token":"默认","method":"tools/call","tool":"desktop_type","args":{"ref_id":"@s1:e3","text":"你好"},"result":"ok","duration_ms":412,"result_bytes":233}
+{"time":"2026-12-30T15:04:05+09:00","ip":"192.0.2.30","token":"默认","method":"tools/call","tool":"desktop_type","args":{"ref_id":"@s1:e3","text":"你好"},"result":"ok","duration_ms":412,"result_bytes":233}
 ```
 
 - 参数里超过 200 字的字符串截断并注明原长度；图片 / 二进制只记大小；截图等返回内容不存原图，只记大小（`result_bytes`）。
@@ -120,7 +120,7 @@ npx @modelcontextprotocol/inspector --cli http://192.168.1.20:18780/mcp --transp
 下载驱动时使用（不影响 Loki 本身）：
 
 - **自动识别系统代理**（默认）：Windows 读系统代理设置（含 PAC、自动检测）；macOS 读系统网络代理设置；Linux 读 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 和桌面代理设置（GNOME、KDE）。
-- **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@10.0.0.1:1080`。
+- **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@192.0.2.1:1080`。
 - **不用代理**。
 - 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前。
 

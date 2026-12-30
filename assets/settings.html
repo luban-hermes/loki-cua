@@ -77,7 +77,7 @@
 
   <section id="secAllow">
     <h2>IP 白名单</h2>
-    <textarea id="allowText" placeholder="每行一个 CIDR，如 10.0.0.0/8 或 2001:db8::/32；留空 = 允许所有来源"></textarea>
+    <textarea id="allowText" placeholder="每行一个 CIDR，如 192.0.2.0/24 或 2001:db8::/32；留空 = 允许所有来源"></textarea>
     <div class="row"><button class="primary" id="btnAllow">保存白名单</button><span id="allowMsg"></span></div>
     <p class="note">只作用于 /mcp。来源 IP 不在白名单时返回 403 并记审计。</p>
   </section>
@@ -101,7 +101,7 @@
       <label><input type="radio" name="pmode" value="none"> 不用代理</label>
     </div>
     <div class="row"><span class="muted">识别到 / 当前使用：</span><span id="proxyDetected">—</span></div>
-    <div class="row"><label>手动代理地址 <input type="text" id="proxyUrl" size="40" placeholder="http://user:pass@10.0.0.1:8080 或 socks5://10.0.0.1:1080"></label></div>
+    <div class="row"><label>手动代理地址 <input type="text" id="proxyUrl" size="40" placeholder="http://user:pass@192.0.2.1:8080 或 socks5://192.0.2.1:1080"></label></div>
     <div class="row"><label>GitHub 下载镜像前缀（可选） <input type="text" id="proxyMirror" size="30" placeholder="https://ghfast.top/"></label></div>
     <div class="row"><button class="primary" id="btnProxy">保存代理设置</button><span id="proxyMsg"></span></div>
   </section>
