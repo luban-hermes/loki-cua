@@ -44,11 +44,16 @@ pub fn agent(proxy: &Effective) -> Result<ureq::Agent, String> {
     Ok(b.build())
 }
 
+/// `drivers.toml` 没写 `size` 的驱动，下载最多这么多字节（512 MB，#1990）。
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
 /// 下载到 `dest`（先写 `.part`），边下边算 SHA-256；不一致删掉并报错。
+/// 已下载的字节数超过 `max_bytes` 立刻中止并删掉 `.part`（不等下载完再校验，防恶意镜像或代理写满磁盘，#1990）。
 pub fn download_verified(
     agent: &ureq::Agent,
     url: &str,
     expect_sha256: &str,
+    max_bytes: u64,
     dest: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
@@ -60,6 +65,11 @@ pub fn download_verified(
     let total = resp
         .header("content-length")
         .and_then(|v| v.parse::<u64>().ok());
+    if let Some(t) = total.filter(|t| *t > max_bytes) {
+        return Err(format!(
+            "下载大小 {t} 字节超过上限 {max_bytes} 字节，已中止"
+        ));
+    }
     let mut reader = resp.into_reader();
     let mut f = std::fs::File::create(&part).map_err(|e| format!("写文件失败：{e}"))?;
     let mut hasher = Sha256::new();
@@ -74,6 +84,11 @@ pub fn download_verified(
                 return Err(format!("下载中断：{e}"));
             }
         };
+        if got + n as u64 > max_bytes {
+            drop(f);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("下载内容超过上限 {max_bytes} 字节，已中止"));
+        }
         hasher.update(&buf[..n]);
         if let Err(e) = f.write_all(&buf[..n]) {
             let _ = std::fs::remove_file(&part);
@@ -199,6 +214,66 @@ mod tests {
         format!("http://{addr}/driver.tar.gz")
     }
 
+    /// 起一个不带 content-length、一直往外写的本地 HTTP 服务（模拟恶意镜像），返回地址。
+    fn serve_endless() -> String {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let mut s = s;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+                let chunk = vec![b'z'; 64 * 1024];
+                // 最多写 64 MB，客户端中止后写失败即退出
+                for _ in 0..1024 {
+                    if s.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        format!("http://{addr}/driver.tar.gz")
+    }
+
+    /// #1990：超过上限立刻中止并删 `.part`，不等下载完；声明的 content-length 超过上限时不开始写。
+    #[test]
+    fn download_over_limit_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("driver.tar.gz");
+        let agent = agent(&Effective::Direct).unwrap();
+        let sha = "0".repeat(64);
+        let mut max_seen = 0u64;
+        let err = download_verified(&agent, &serve_endless(), &sha, 300_000, &dest, |got, _| {
+            max_seen = max_seen.max(got)
+        })
+        .unwrap_err();
+        assert!(err.contains("超过上限 300000 字节"), "{err}");
+        assert!(max_seen <= 300_000, "{max_seen}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // 声明的大小就超过上限
+        let url = serve_bytes(vec![b'a'; 2048]);
+        let err = download_verified(&agent, &url, &sha, 1024, &dest, |_, _| {}).unwrap_err();
+        assert!(
+            err.contains("下载大小 2048 字节超过上限 1024 字节"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // 正好等于上限可以下（再由 SHA-256 判定）
+        let body = vec![b'b'; 1024];
+        let good = hex::encode(Sha256::digest(&body));
+        let url = serve_bytes(body.clone());
+        download_verified(&agent, &url, &good, 1024, &dest, |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
     #[test]
     fn sha_mismatch_rejected_and_nothing_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -207,14 +282,14 @@ mod tests {
         let dest = dir.path().join("driver.tar.gz");
         let agent = agent(&Effective::Direct).unwrap();
         let expect = "c23fe4e4".to_string() + &"0".repeat(56);
-        let err = download_verified(&agent, &url, &expect, &dest, |_, _| {}).unwrap_err();
+        let err = download_verified(&agent, &url, &expect, 1 << 20, &dest, |_, _| {}).unwrap_err();
         assert!(err.contains("SHA-256 不一致"), "{err}");
         assert!(!dest.exists());
         assert!(!dest.with_extension("part").exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         // 内容对得上时才落盘
         let good = hex::encode(Sha256::digest(&body));
-        download_verified(&agent, &url, &good, &dest, |_, _| {}).unwrap();
+        download_verified(&agent, &url, &good, body.len() as u64, &dest, |_, _| {}).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         assert!(!dest.with_extension("part").exists());
     }

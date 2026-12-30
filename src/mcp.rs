@@ -20,7 +20,8 @@ use std::time::Instant;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
 pub const SESSION_HEADER: &str = "mcp-session-id";
-/// `/mcp` 请求体上限（字节）。超出返回 413，审计记一行 `result=payload_too_large`。
+/// `/mcp` 请求体上限（字节）。超出返回 413，审计记一行 `result=payload_too_large`；
+/// 读请求体时的其他错误返回 400，记 `result=body_read_error`。
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 struct Reply {
@@ -84,6 +85,18 @@ pub fn classify_result(resp: &Value) -> String {
     "ok".into()
 }
 
+/// 读请求体的错误是不是超过上限（`http_body_util::LengthLimitError`，可能包在 axum 的错误里）。
+pub fn is_length_limit(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(e);
+    while let Some(x) = cur {
+        if x.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cur = x.source();
+    }
+    false
+}
+
 pub async fn handle(
     State(st): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -108,31 +121,36 @@ pub async fn handle(
         result: String::new(),
         duration_ms: 0,
         result_bytes: None,
+        dropped: None,
     };
 
-    // 显式请求体上限：超出不读完，记一行审计
+    // 显式请求体上限：超出不读完，记一行审计。读的过程中出错（客户端中途断开、读超时等）
+    // 记 body_read_error（400），不混进 payload_too_large（#1990）
     let body: Bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
-            let declared = headers
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| format!("，声明 {v} 字节"))
-                .unwrap_or_default();
-            audit.args = Value::String(format!(
-                "<请求体超过 {MAX_BODY_BYTES} 字节{declared}，未记录>"
-            ));
-            audit.result = "payload_too_large".into();
-            let body = serde_json::to_vec(&json!({"error": "payload_too_large"})).unwrap();
+        Err(e) => {
+            let too_large = is_length_limit(&e);
+            let (status, code) = if too_large {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+            } else {
+                (StatusCode::BAD_REQUEST, "body_read_error")
+            };
+            audit.args = Value::String(if too_large {
+                let declared = headers
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| format!("，声明 {v} 字节"))
+                    .unwrap_or_default();
+                format!("<请求体超过 {MAX_BODY_BYTES} 字节{declared}，未记录>")
+            } else {
+                format!("<读取请求体失败：{e}，未记录>")
+            });
+            audit.result = code.into();
+            let body = serde_json::to_vec(&json!({"error": code})).unwrap();
             audit.duration_ms = started.elapsed().as_millis() as u64;
             audit.result_bytes = Some(body.len() as u64);
             st.audit.write(&audit);
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                [("content-type", "application/json")],
-                body,
-            )
-                .into_response();
+            return (status, [("content-type", "application/json")], body).into_response();
         }
     };
 
@@ -425,6 +443,16 @@ fn driver_error_reply(id: &Value, e: &DriverError) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn length_limit_detected_through_wrappers() {
+        let e = axum::body::to_bytes(axum::body::Body::from(vec![0u8; 10]), 5)
+            .await
+            .unwrap_err();
+        assert!(is_length_limit(&e));
+        let io = axum::Error::new(std::io::Error::other("connection reset"));
+        assert!(!is_length_limit(&io));
+    }
 
     #[test]
     fn classify() {

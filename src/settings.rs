@@ -394,12 +394,12 @@ struct ProxyBody {
 
 async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) -> Response {
     let current = st.cfg.read().unwrap().proxy.clone();
-    // 页面回显的是打码地址（scheme://***@host:port）：和打码后的旧地址完全相同才沿用旧地址；
-    // 只改了主机或端口、仍保留 ***@ 的，把旧的用户名密码接到新地址上
+    // 页面回显的是打码地址（scheme://***@host:port）：host:port 没变才沿用旧的用户名密码；
+    // 改了主机或端口还保留 ***@ 的，返回 422 要求重新填写（#1990）
     let manual_url = match b.manual_url {
         Some(u) => match unmask_manual_url(u.trim(), &current.manual_url) {
             Ok(u) => u,
-            Err(m) => return bad("invalid_proxy", m),
+            Err((code, m)) => return bad(code, m),
         },
         None => current.manual_url.clone(),
     };
@@ -432,24 +432,39 @@ async fn put_proxy(State(st): State<Arc<AppState>>, Json(b): Json<ProxyBody>) ->
 }
 
 /// 把设置页提交的（可能打码的）手动代理地址还原成要保存的地址。
-pub fn unmask_manual_url(submitted: &str, current: &str) -> Result<String, String> {
+///
+/// 打码地址（`scheme://***@host:port`）只在 `host:port` 和旧地址相同时沿用旧的用户名密码；
+/// 主机或端口改了就要求重新填写（返回 `proxy_credentials_required`），免得把旧账号发给新主机（#1990）。
+/// 出错时返回（错误码，说明）。
+pub fn unmask_manual_url(submitted: &str, current: &str) -> Result<String, (&'static str, String)> {
+    const RETYPE: &str = "代理地址里的 *** 是打码后的用户名密码，请重新填写完整地址";
     if !submitted.contains("***@") {
         return Ok(submitted.to_string());
     }
     if submitted == crate::proxy::mask_url(current) {
         return Ok(current.to_string());
     }
-    let cred = current
+    let cur = current
         .split_once("://")
-        .and_then(|(_, rest)| rest.rsplit_once('@'))
-        .map(|(c, _)| c);
-    let (Some(cred), Some((scheme, rest))) = (cred, submitted.split_once("://")) else {
-        return Err("代理地址里的 *** 是打码后的用户名密码，请重新填写完整地址".into());
+        .and_then(|(_, rest)| rest.rsplit_once('@'));
+    let (Some((cred, cur_host)), Some((scheme, rest))) = (cur, submitted.split_once("://")) else {
+        return Err(("invalid_proxy", RETYPE.into()));
     };
     let host = rest
         .strip_prefix("***@")
-        .ok_or_else(|| "代理地址里的 *** 是打码后的用户名密码，请重新填写完整地址".to_string())?;
+        .ok_or_else(|| ("invalid_proxy", RETYPE.to_string()))?;
+    if authority(host) != authority(cur_host) {
+        return Err((
+            "proxy_credentials_required",
+            "代理的主机或端口改了，请重新填写用户名和密码（不会把原来的账号用在新地址上）".into(),
+        ));
+    }
     Ok(format!("{scheme}://{cred}@{host}"))
+}
+
+/// 比较用的 `host:port`：去掉结尾的 `/`，主机名不分大小写。
+fn authority(hostport: &str) -> String {
+    hostport.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 #[derive(Deserialize)]
@@ -635,14 +650,30 @@ mod tests {
             unmask_manual_url("socks5://***@192.0.2.1:1080", cur).unwrap(),
             cur
         );
-        // 改了主机端口：用旧账号接新地址
+        // 只改了协议、host:port 不变：沿用旧账号
         assert_eq!(
-            unmask_manual_url("socks5://***@192.0.2.9:1081", cur).unwrap(),
-            "socks5://u:secret@192.0.2.9:1081"
+            unmask_manual_url("http://***@192.0.2.1:1080", cur).unwrap(),
+            "http://u:secret@192.0.2.1:1080"
         );
+        // #1990：改了主机或端口，要求重填，不把旧账号接到新地址
+        for changed in [
+            "socks5://***@192.0.2.9:1081",
+            "socks5://***@192.0.2.9:1080",
+            "socks5://***@192.0.2.1:1081",
+            "http://***@198.51.100.3:3128",
+        ] {
+            let (code, msg) = unmask_manual_url(changed, cur).unwrap_err();
+            assert_eq!(code, "proxy_credentials_required", "{changed}");
+            assert!(msg.contains("重新填写用户名和密码"), "{msg}");
+        }
+        // 主机名大小写、结尾 / 不算改
         assert_eq!(
-            unmask_manual_url("http://***@192.0.2.9:3128", cur).unwrap(),
-            "http://u:secret@192.0.2.9:3128"
+            unmask_manual_url(
+                "socks5://***@Proxy.Example:1080/",
+                "socks5://u:p@proxy.example:1080"
+            )
+            .unwrap(),
+            "socks5://u:p@Proxy.Example:1080/"
         );
         // 新地址不打码：原样
         assert_eq!(
@@ -650,7 +681,12 @@ mod tests {
             "http://a:b@192.0.2.2:8080"
         );
         // 旧地址没有账号，却提交了 ***@
-        assert!(unmask_manual_url("http://***@192.0.2.2:8080", "http://192.0.2.1:8080").is_err());
+        assert_eq!(
+            unmask_manual_url("http://***@192.0.2.2:8080", "http://192.0.2.1:8080")
+                .unwrap_err()
+                .0,
+            "invalid_proxy"
+        );
     }
 
     #[test]

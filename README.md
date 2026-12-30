@@ -112,7 +112,8 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 
 - 参数里超过 200 字的字符串截断并注明原长度；图片 / 二进制只记大小；截图等返回内容不存原图，只记大小（`result_bytes`）。
 - 没通过鉴权或解析的请求（401、403、`parse_error` 等）不记参数，只记大小，如 `"<未认证，参数 1234 字节未记录>"`；`tool`、`method` 同样按 200 字截断。
-- 每行最长 4 KB，超出时 `args` 整段换成 `…(原长 N)`；请求体超过 2 MB 返回 413，记一行 `result=payload_too_large`。
+- 每行最长 4 KB，超出时 `args` 整段换成 `…(原长 N)`；请求体超过 2 MB 返回 413，记一行 `result=payload_too_large`；读请求体时出错（客户端中途断开、读超时等）返回 400，记 `result=body_read_error`。
+- 当天文件超过 200 MB 后不再逐条记录，文件末尾只保留一行「已达上限（当天审计 200 MB），丢弃 N 行」（`result=audit_capped`，`dropped` 为丢弃行数，N 随丢弃更新）；次日换新文件后恢复。这是「每个请求一行」的例外，防止同网段的人刷请求写满磁盘。
 - Linux / macOS 上数据目录权限 0700，审计和日志文件 0600（审计里可能有 Agent 替用户输入的文字）。
 - 默认保留 30 天（设置页可改 1–365 天），每天启动时和零点清理。
 - 设置页显示最近 500 条，可按 IP、令牌、工具筛选（每个文件最多从末尾读 8 MB）；可导出当天文件（超过 16 MB 只导出最后 16 MB，完整文件在数据目录 `audit/` 下）。
@@ -124,9 +125,11 @@ npx @modelcontextprotocol/inspector --cli http://192.0.2.20:18780/mcp --transpor
 
 - **自动识别系统代理**（默认）：Windows 读系统代理设置（含 PAC、自动检测）；macOS 读系统网络代理设置；Linux 读 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 和桌面代理设置（GNOME、KDE）。
 - **手动**：HTTP 或 SOCKS5 地址，可带用户名密码，如 `socks5://user:pass@192.0.2.1:1080`。不支持 `https://` 代理地址（到代理本身走 TLS 的那种）；访问 HTTPS 网站的代理也写 `http://`。
+- 设置页回显的手动地址里用户名密码打码为 `***`。只改了协议时沿用原账号；改了主机或端口要重新填写用户名密码（返回 422 `proxy_credentials_required`），不会把原账号发给新地址。
 - 环境变量方式不处理 `NO_PROXY`（只用来下载 GitHub 上的驱动）。
 - **不用代理**。
 - 可选 **GitHub 下载镜像前缀**（如 `https://ghfast.top/`），只加在 `github.com` 的下载地址前。
+- 下载大小有上限：`drivers.toml` 里每个驱动写了下载包的 `size`，已下载的字节数超过它就立刻中止并删掉临时文件（没写的按 512 MB），不等下完再核对 SHA-256。
 
 ## 开发 / Development
 

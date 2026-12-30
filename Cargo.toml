@@ -32,6 +32,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "socks-prox
 flate2 = "1"
 tar = "0.4"
 hex = "0.4"
+http-body-util = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

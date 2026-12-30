@@ -617,6 +617,7 @@ dependencies = [
  "chrono",
  "flate2",
  "hex",
+ "http-body-util",
  "if-addrs",
  "ipnet",
  "libc",
