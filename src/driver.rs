@@ -397,6 +397,9 @@ pub struct DriverManager {
     proxy: Mutex<ProxyConfig>,
     /// 插件私有的 daemon（macOS Cua Driver）；驱动启动前确保它在，停止、重启时结束它
     daemon: Mutex<Option<Arc<crate::drivers::macos::Daemon>>>,
+    /// 测试用：看护任务走到某个检查点时停住，等测试放行（见 [`DriverManager::checkpoint`]）
+    #[cfg(test)]
+    holds: Mutex<HashMap<&'static str, Arc<tests::Hold>>>,
 }
 
 const TAIL_LINES: usize = 20;
@@ -426,6 +429,8 @@ impl DriverManager {
             shutting_down: AtomicBool::new(false),
             proxy: Mutex::new(proxy),
             daemon: Mutex::new(None),
+            #[cfg(test)]
+            holds: Mutex::new(HashMap::new()),
         })
     }
 
@@ -747,6 +752,21 @@ impl DriverManager {
         )
     }
 
+    /// 测试用检查点：测试登记了同名的停点时，在这里停住，等测试放行（一次性）。正式构建里什么也不做。
+    #[cfg(test)]
+    async fn checkpoint(&self, name: &'static str) {
+        let h = self.holds.lock().unwrap().remove(name);
+        if let Some(h) = h {
+            h.reached.add_permits(1);
+            if let Ok(p) = h.release.acquire().await {
+                p.forget();
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn checkpoint(&self, _name: &'static str) {}
+
     /// 启动驱动并看护：退出后重启一次，再退出就不可用。
     async fn supervise(self: Arc<Self>, bin: PathBuf, args: Vec<String>, env: DriverEnv) {
         let mut starts = 0u32;
@@ -800,6 +820,7 @@ impl DriverManager {
                         self.set_phase(Phase::Stopped);
                         return;
                     }
+                    self.checkpoint("exited").await;
                     // 驱动重启时 daemon 也重新拉起
                     self.stop_daemon().await;
                     let st = status
@@ -838,6 +859,7 @@ impl DriverManager {
             }
             self.inner.lock().unwrap().restarts += 1;
             crate::log_warn!("自动重启驱动一次");
+            self.checkpoint("restarted").await;
         }
     }
 
@@ -1385,5 +1407,118 @@ mod tests {
         assert_eq!(DriverError::QueueTimeout.code(), "queue_timeout");
         assert_eq!(DriverError::QueueTimeout.http_status(), 503);
         assert_eq!(DriverError::NoDesktopSession.http_status(), 503);
+    }
+
+    /// 测试停点：看护任务走到同名检查点时停住，测试确认到达后放行。
+    pub(super) struct Hold {
+        pub(super) reached: tokio::sync::Semaphore,
+        pub(super) release: tokio::sync::Semaphore,
+    }
+
+    impl DriverManager {
+        fn hold(&self, name: &'static str) -> Arc<Hold> {
+            let h = Arc::new(Hold {
+                reached: tokio::sync::Semaphore::new(0),
+                release: tokio::sync::Semaphore::new(0),
+            });
+            self.holds.lock().unwrap().insert(name, h.clone());
+            h
+        }
+    }
+
+    impl Hold {
+        async fn reached(&self, what: &str) {
+            tokio::time::timeout(Duration::from_secs(20), self.reached.acquire())
+                .await
+                .unwrap_or_else(|_| panic!("看护任务没有走到「{what}」"))
+                .unwrap()
+                .forget();
+        }
+        fn release(&self) {
+            self.release.add_permits(1);
+        }
+    }
+
+    /// 假驱动（python3）：回 initialize 和其他请求；收到 crash 就退出。
+    #[cfg(unix)]
+    const FAKE_DRIVER: &str = r#"
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "crash":
+        sys.exit(1)
+    if "id" in m:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}), flush=True)
+"#;
+
+    #[cfg(unix)]
+    async fn wait_state(m: &DriverManager, state: &str) {
+        let t0 = std::time::Instant::now();
+        while m.status().state != state {
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "驱动没有进入 {state}：{:?}",
+                m.status()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// #2039：驱动进程一退出，状态就离开 ready；停 daemon、记日志、restarts += 1 期间都不是 ready，
+    /// 不会出现「restarts 已加 1 但仍 ready」（那时调用会 503）。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn driver_exit_leaves_ready_before_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = DriverManager::new(
+            None,
+            dir.path(),
+            DriverOptions {
+                queue_timeout: Duration::from_secs(10),
+                call_timeout: Duration::from_secs(10),
+                init_timeout: Duration::from_secs(10),
+                has_desktop: true,
+                override_cmd: Some((
+                    PathBuf::from("python3"),
+                    vec!["-c".into(), FAKE_DRIVER.into()],
+                )),
+            },
+            ProxyConfig::default(),
+        );
+        let exited = m.hold("exited");
+        let restarted = m.hold("restarted");
+        m.launch();
+        wait_state(&m, "ready").await;
+        assert_eq!(m.status().restarts, 0);
+        assert!(m.call("ping", None, false).await.is_ok());
+
+        // 驱动进程退出
+        assert!(m.call("crash", None, false).await.is_err());
+
+        // 退出后、停 daemon 之前
+        exited.reached("驱动退出后").await;
+        let st = m.status();
+        assert_ne!(st.state, "ready", "驱动已退出仍报 ready：{st:?}");
+        assert_eq!(st.restarts, 0);
+        assert_eq!(
+            m.ready_conn().err(),
+            Some(DriverError::Unavailable("驱动正在启动".into()))
+        );
+        exited.release();
+
+        // restarts += 1 之后、下一轮启动之前
+        restarted.reached("restarts += 1 之后").await;
+        let st = m.status();
+        assert_eq!(st.restarts, 1);
+        assert_ne!(st.state, "ready", "restarts 已加 1 仍报 ready：{st:?}");
+        assert!(m.ready_conn().is_err());
+        restarted.release();
+
+        // 重启完成：ready 时调用成功
+        wait_state(&m, "ready").await;
+        assert_eq!(m.status().restarts, 1);
+        assert!(m.call("ping", None, false).await.is_ok());
+        m.stop().await;
+        assert_eq!(m.status().state, "error");
     }
 }
