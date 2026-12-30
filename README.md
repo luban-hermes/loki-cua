@@ -34,6 +34,12 @@ with bearer tokens, an IP allowlist and an audit log. It is a single self-contai
 - 没有桌面会话（Linux 没有 `DISPLAY` 和 `WAYLAND_DISPLAY`；Windows 在 session 0）时不启动驱动，`/mcp` 返回 `no_desktop_session`（HTTP 503）。
 - Linux Wayland：遇到系统授权弹窗（portal）时需要在这台电脑上点同意。
 
+### 已知限制 / Known limitations
+
+- 驱动以无头（headless）模式运行（`agent-desktop mcp`）：只走系统无障碍接口，不抢焦点、不移动真实鼠标、不模拟真实键盘。
+- **Linux GNOME Wayland 上不能往终端里打字**：终端（ptyxis、GNOME Terminal 等）的文字区不是可编辑控件，`desktop_type` 返回 `ACTION_NOT_SUPPORTED`，`desktop_press` 也因 Wayland 不允许激活别的程序的窗口而失败。可以打开终端、点按钮、截图，也可以往普通输入框、文本编辑器等可编辑控件里输入文字。
+- On GNOME Wayland the driver cannot type into terminal emulators (their text area is not an editable accessibility control, and Wayland forbids activating another client's window). Editable controls such as text fields and editors work.
+
 ## 运行 / Run
 
 ```bash
