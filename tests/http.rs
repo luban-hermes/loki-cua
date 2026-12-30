@@ -993,16 +993,28 @@ async fn proxy_and_listen_settings() {
             .manual_url,
         "socks5://u:secret@192.0.2.12:1080"
     );
-    // 只改了主机端口（仍是 ***@）：用原账号接到新地址，不能悄悄丢掉改动
+    // #1990：改了主机端口（仍是 ***@）：422 要求重填，不把原账号接到新地址，配置不变
     let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://***@192.0.2.13:1081", "github_mirror": ""}))).await;
-    assert_eq!(r.status, 200);
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(r.json()["error"], "proxy_credentials_required");
     assert_eq!(
         Config::load(&s.st.paths.config())
             .unwrap()
             .unwrap()
             .proxy
             .manual_url,
-        "socks5://u:secret@192.0.2.13:1081"
+        "socks5://u:secret@192.0.2.12:1080"
+    );
+    // 新主机带上重新填写的账号：照常保存
+    let r = s.api("PUT", "/proxy", Some(json!({"mode": "manual", "manual_url": "socks5://v:other@192.0.2.13:1081", "github_mirror": ""}))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        Config::load(&s.st.paths.config())
+            .unwrap()
+            .unwrap()
+            .proxy
+            .manual_url,
+        "socks5://v:other@192.0.2.13:1081"
     );
     // https:// 代理拒绝并提示
     let r = s
@@ -1137,6 +1149,41 @@ async fn raw_mcp(s: &Srv, token: Option<&str>, body: String) -> Resp {
     http("POST", s.url("/mcp"), h, Some(body)).await
 }
 
+/// #1990：客户端发了一半请求体就断开：记 body_read_error，不记成 payload_too_large。
+#[tokio::test(flavor = "multi_thread")]
+async fn truncated_body_is_body_read_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = start(Opts::default()).await;
+    let mut c = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:{}\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{{\"jsonrpc\"",
+        s.addr.port()
+    );
+    c.write_all(head.as_bytes()).await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut buf)).await;
+    let t0 = Instant::now();
+    let a = loop {
+        let a = s.audit();
+        if !a.is_empty() || t0.elapsed() > Duration::from_secs(5) {
+            break a;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0]["result"], "body_read_error");
+    assert!(a[0]["args"]
+        .as_str()
+        .unwrap()
+        .starts_with("<读取请求体失败："));
+    // 超过上限的仍是 413 payload_too_large
+    let r = raw_mcp(&s, None, "x".repeat(loki_cua::mcp::MAX_BODY_BYTES + 1)).await;
+    assert_eq!(r.status, 413);
+    assert_eq!(s.audit()[1]["result"], "payload_too_large");
+    s.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_lines_are_bounded() {
     use loki_cua::audit::MAX_LINE_BYTES;
@@ -1257,6 +1304,7 @@ async fn tampered_download_is_rejected() {
         url,
         // 上游 v1.4.1 linux 包的摘要开头，与服务返回的内容对不上
         sha256: "c23fe4e4".to_string() + &"0".repeat(56),
+        size: None,
         archive: "tar.gz".into(),
         bin: "agent-desktop".into(),
         args: vec!["mcp".into()],
@@ -1284,6 +1332,39 @@ async fn tampered_download_is_rejected() {
     // 调用 MCP 返回驱动不可用
     let r = s.call("desktop_screenshot", json!({})).await;
     assert_eq!(r.status, 503);
+    s.stop().await;
+}
+
+/// #1990：drivers.toml 的 size 小于实际下载内容时立刻中止，不留 `.part`。
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_download_is_aborted() {
+    let url = serve_bytes(vec![b'x'; 64 * 1024]);
+    let spec = loki_cua::driver::DriverSpec {
+        driver: "agent-desktop".into(),
+        repo: String::new(),
+        version: "v1.4.1".into(),
+        license: String::new(),
+        url,
+        sha256: "0".repeat(64),
+        size: Some(1000),
+        archive: "tar.gz".into(),
+        bin: "agent-desktop".into(),
+        args: vec!["mcp".into()],
+    };
+    let s = start(Opts {
+        spec: Some(spec),
+        ..Default::default()
+    })
+    .await;
+    s.wait_driver("error").await;
+    let st = s.st.driver.status();
+    assert_eq!(st.reason_code, Some("download_failed"), "{st:?}");
+    assert!(st.detail.contains("超过上限 1000 字节"), "{}", st.detail);
+    let dl = s.st.paths.drivers_dir().join(".download");
+    let left: Vec<_> = std::fs::read_dir(&dl)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "下载目录有残留：{left:?}");
     s.stop().await;
 }
 
