@@ -811,6 +811,9 @@ impl DriverManager {
                     let conn = {
                         let mut g = self.inner.lock().unwrap();
                         g.kill = None;
+                        // 驱动进程一退出就离开 Ready（和取走连接在同一把锁里，#2039）：之后停 daemon、
+                        // 记日志、restarts += 1 期间都报「正在启动驱动」，不会出现 restarts 已加 1 仍 ready
+                        g.phase = Phase::Starting;
                         g.conn.take()
                     };
                     if let Some(c) = conn {
