@@ -15,11 +15,7 @@ pub fn init(path: &Path) {
             let _ = std::fs::rename(path, path.with_extension("log.1"));
         }
     }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    match crate::paths::open_private_append(path) {
         Ok(f) => *LOG_FILE.lock().unwrap() = Some(f),
         Err(e) => eprintln!("无法打开日志文件 {}: {e}", path.display()),
     }

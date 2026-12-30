@@ -8,7 +8,7 @@ use crate::audit::{sanitize_args, AuditRecord};
 use crate::auth::{normalize_ip, parse_bearer, verify_token};
 use crate::driver::DriverError;
 use crate::server::{AppState, Session};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +20,8 @@ use std::time::Instant;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
 pub const SESSION_HEADER: &str = "mcp-session-id";
+/// `/mcp` 请求体上限（字节）。超出返回 413，审计记一行 `result=payload_too_large`。
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 struct Reply {
     status: StatusCode,
@@ -87,10 +89,53 @@ pub async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     method: Method,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let started = Instant::now();
     let ip = normalize_ip(peer.ip());
+    let http_method = if method == Method::POST {
+        String::new()
+    } else {
+        format!("HTTP {method}")
+    };
+    let mut audit = AuditRecord {
+        time: crate::config::now_iso(),
+        ip: ip.to_string(),
+        token: String::new(),
+        method: http_method,
+        tool: String::new(),
+        args: Value::Null,
+        result: String::new(),
+        duration_ms: 0,
+        result_bytes: None,
+    };
+
+    // 显式请求体上限：超出不读完，记一行审计
+    let body: Bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            let declared = headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| format!("，声明 {v} 字节"))
+                .unwrap_or_default();
+            audit.args = Value::String(format!(
+                "<请求体超过 {MAX_BODY_BYTES} 字节{declared}，未记录>"
+            ));
+            audit.result = "payload_too_large".into();
+            let body = serde_json::to_vec(&json!({"error": "payload_too_large"})).unwrap();
+            audit.duration_ms = started.elapsed().as_millis() as u64;
+            audit.result_bytes = Some(body.len() as u64);
+            st.audit.write(&audit);
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                [("content-type", "application/json")],
+                body,
+            )
+                .into_response();
+        }
+    };
+
     let parsed: Option<Value> = if body.is_empty() {
         None
     } else {
@@ -102,14 +147,25 @@ pub async fn handle(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let tool = if rpc_method == "tools/call" {
-        msg.and_then(|m| m["params"]["name"].as_str())
+    // method、tool 在写审计时统一按 200 字截断（AuditRecord::bounded）
+    if method == Method::POST {
+        audit.method = rpc_method.clone();
+    }
+    if rpc_method == "tools/call" {
+        audit.tool = msg
+            .and_then(|m| m["params"]["name"].as_str())
             .unwrap_or("")
-            .to_string()
-    } else {
-        String::new()
-    };
-    let args = if rpc_method == "tools/call" {
+            .to_string();
+    }
+
+    let reply = process(&st, ip, &method, &headers, parsed.as_ref(), &mut audit).await;
+
+    // 参数只给通过了鉴权且能解析的请求记；其他只记大小
+    audit.args = if audit.token.is_empty() {
+        Value::String(format!("<未认证，参数 {} 字节未记录>", body.len()))
+    } else if matches!(reply.result.as_str(), "parse_error" | "batch_not_supported") {
+        Value::String(format!("<无法解析，参数 {} 字节未记录>", body.len()))
+    } else if rpc_method == "tools/call" {
         msg.map(|m| sanitize_args(&m["params"]["arguments"]))
             .unwrap_or(Value::Null)
     } else {
@@ -117,23 +173,6 @@ pub async fn handle(
             .map(sanitize_args)
             .unwrap_or(Value::Null)
     };
-    let mut audit = AuditRecord {
-        time: crate::config::now_iso(),
-        ip: ip.to_string(),
-        token: String::new(),
-        method: if method == Method::POST {
-            rpc_method.clone()
-        } else {
-            format!("HTTP {method}")
-        },
-        tool,
-        args,
-        result: String::new(),
-        duration_ms: 0,
-        result_bytes: None,
-    };
-
-    let reply = process(&st, ip, &method, &headers, parsed.as_ref(), &mut audit).await;
 
     let body_bytes = reply
         .body

@@ -13,6 +13,14 @@ use std::sync::Mutex;
 pub const MAX_STR_CHARS: usize = 200;
 /// 设置页最多显示的条数。
 pub const RECENT_LIMIT: usize = 500;
+/// 每行审计（JSON，不含换行）的总长度上限（字节）。超出时 `args` 整段换成 `…(原长 N)`。
+pub const MAX_LINE_BYTES: usize = 4096;
+/// 读审计（设置页列表）时每个文件最多从末尾往前读这么多字节。
+pub const RECENT_SCAN_BYTES_PER_FILE: u64 = 8 * 1024 * 1024;
+/// 读审计时所有文件合计最多读这么多字节。
+pub const RECENT_SCAN_BYTES_TOTAL: u64 = 64 * 1024 * 1024;
+/// 读审计时跳过超过这个长度的行（旧版本可能写过超长行）。
+const MAX_READ_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AuditRecord {
@@ -59,18 +67,63 @@ pub fn sanitize_args(v: &Value) -> Value {
     }
 }
 
-fn sanitize_str(s: &str) -> String {
+/// 字符串按 200 字规则截断（`data:` URL 只记大小）。
+pub fn sanitize_str(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("data:") {
         if let Some(idx) = rest.find(";base64,") {
             return binary_marker(base64_decoded_len(&rest[idx + 8..]));
         }
     }
+    cut_chars(s, MAX_STR_CHARS)
+}
+
+/// 截到 `max` 字（按字符计），超出加 `…(原长 N)`。
+fn cut_chars(s: &str, max: usize) -> String {
     let n = s.chars().count();
-    if n > MAX_STR_CHARS {
-        let head: String = s.chars().take(MAX_STR_CHARS).collect();
+    if n > max {
+        let head: String = s.chars().take(max).collect();
         format!("{head}…(原长 {n})")
     } else {
         s.to_string()
+    }
+}
+
+impl AuditRecord {
+    /// 写盘前的统一限长：`method`、`tool`、`token`、`result`、`ip` 按 200 字截断；
+    /// 整行超过 [`MAX_LINE_BYTES`] 时 `args` 整段换成 `…(原长 N)`（N 为 args 序列化后的字节数）；
+    /// 仍超出（比如字段里全是要转义的控制字符）就把文本字段再截短，保证不超过上限。
+    pub fn bounded(mut self) -> Self {
+        for s in [
+            &mut self.method,
+            &mut self.tool,
+            &mut self.token,
+            &mut self.result,
+            &mut self.ip,
+            &mut self.time,
+        ] {
+            *s = cut_chars(s, MAX_STR_CHARS);
+        }
+        let len = |r: &AuditRecord| serde_json::to_vec(r).map(|v| v.len()).unwrap_or(usize::MAX);
+        if len(&self) <= MAX_LINE_BYTES {
+            return self;
+        }
+        let args_len = serde_json::to_vec(&self.args).map(|v| v.len()).unwrap_or(0);
+        self.args = Value::String(format!("…(原长 {args_len})"));
+        let mut max = 64;
+        while len(&self) > MAX_LINE_BYTES && max > 0 {
+            for s in [
+                &mut self.method,
+                &mut self.tool,
+                &mut self.token,
+                &mut self.result,
+                &mut self.ip,
+                &mut self.time,
+            ] {
+                *s = s.chars().take(max).collect();
+            }
+            max /= 2;
+        }
+        self
     }
 }
 
@@ -120,6 +173,7 @@ impl Audit {
 
     /// 写一行；失败只记日志，返回是否写成功。
     pub fn write(&self, rec: &AuditRecord) -> bool {
+        let rec = &rec.clone().bounded();
         let date = DateTime::parse_from_rfc3339(&rec.time)
             .map(|t| t.with_timezone(&Local).date_naive())
             .unwrap_or_else(|_| Local::now().date_naive());
@@ -129,10 +183,7 @@ impl Audit {
             line.push(b'\n');
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::create_dir_all(&self.dir)?;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
+            let mut f = crate::paths::open_private_append(&path)?;
             f.write_all(&line)
         })();
         match res {
@@ -169,6 +220,9 @@ impl Audit {
     }
 
     /// 最近的审计（新的在前），按 IP、令牌名、工具筛选（包含匹配），最多 `limit` 条。
+    ///
+    /// 不把文件整份读进内存：每个文件只从末尾往前读 [`RECENT_SCAN_BYTES_PER_FILE`]，
+    /// 所有文件合计最多读 [`RECENT_SCAN_BYTES_TOTAL`]，内存里最多留 `limit` 条；超长行跳过。
     pub fn recent(&self, filter: &AuditFilter, limit: usize) -> Vec<Value> {
         let mut files: Vec<(NaiveDate, PathBuf)> = std::fs::read_dir(&self.dir)
             .map(|rd| {
@@ -185,25 +239,104 @@ impl Audit {
             .unwrap_or_default();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let mut out = Vec::new();
+        let mut budget = RECENT_SCAN_BYTES_TOTAL;
         for (_, path) in files {
-            let Ok(f) = std::fs::File::open(&path) else {
+            if out.len() >= limit || budget == 0 {
+                break;
+            }
+            let want = limit - out.len();
+            let scan = budget.min(RECENT_SCAN_BYTES_PER_FILE);
+            let Ok((lines, read)) = tail_matching(&path, filter, want, scan) else {
                 continue;
             };
-            let mut lines: Vec<Value> = std::io::BufReader::new(f)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-                .filter(|v| filter.matches(v))
-                .collect();
-            lines.reverse();
-            for v in lines {
-                out.push(v);
-                if out.len() >= limit {
-                    return out;
-                }
-            }
+            budget = budget.saturating_sub(read);
+            out.extend(lines);
         }
         out
+    }
+}
+
+/// 读文件最后 `max` 字节（从完整的一行开始）。返回（内容，文件原大小）。
+pub fn read_tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let start = size.saturating_sub(max);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((size - start) as usize);
+    f.take(size - start).read_to_end(&mut buf)?;
+    if start > 0 {
+        let cut = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(buf.len());
+        buf.drain(..cut);
+    }
+    Ok((buf, size))
+}
+
+/// 读文件最后 `scan` 字节里匹配的行，保留最后 `want` 条（新的在前）。返回（行，读了多少字节）。
+fn tail_matching(
+    path: &Path,
+    filter: &AuditFilter,
+    want: usize,
+    scan: u64,
+) -> std::io::Result<(Vec<Value>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let start = size.saturating_sub(scan);
+    f.seek(SeekFrom::Start(start))?;
+    let mut r = std::io::BufReader::new(f.take(size - start));
+    let mut keep: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    let mut buf = Vec::new();
+    let mut first = start > 0; // 从中间开始时第一行不完整，丢掉
+    loop {
+        buf.clear();
+        let n = read_line_capped(&mut r, &mut buf, MAX_READ_LINE_BYTES)?;
+        if n == 0 {
+            break;
+        }
+        if std::mem::take(&mut first) || buf.len() > MAX_READ_LINE_BYTES {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        if filter.matches(&v) {
+            if keep.len() == want {
+                keep.pop_front();
+            }
+            keep.push_back(v);
+        }
+    }
+    Ok((keep.into_iter().rev().collect(), size - start))
+}
+
+/// 读一行（不含换行）。超过 `cap` 的部分不放进 `buf`（`buf.len()` 会等于 `cap + 1` 作为超长标记）。
+/// 返回读掉的字节数（0 = 文件结束）。
+fn read_line_capped(r: &mut impl BufRead, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        let (chunk, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(i) => (&avail[..i], Some(i + 1)),
+            None => (avail, None),
+        };
+        if buf.len() <= cap {
+            let room = cap + 1 - buf.len();
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        let used = done.unwrap_or(avail.len());
+        r.consume(used);
+        total += used;
+        if done.is_some() {
+            return Ok(total);
+        }
     }
 }
 
@@ -394,6 +527,96 @@ mod tests {
         let removed = a.cleanup(today);
         assert_eq!(removed, vec!["2026-12-01.jsonl", "2026-12-29.jsonl"]);
         assert!(a.file_for(today).exists());
+    }
+
+    #[test]
+    fn bounded_line_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Audit::new(dir.path(), 30);
+        let mut r = rec(
+            &Local::now().to_rfc3339(),
+            "192.0.2.1",
+            "",
+            &"t".repeat(5000),
+        );
+        r.method = "m".repeat(100_000);
+        r.args = json!(vec!["ab"; 50_000]);
+        assert!(a.write(&r));
+        let text = std::fs::read_to_string(a.file_for(Local::now().date_naive())).unwrap();
+        let line = text.lines().next().unwrap();
+        assert!(line.len() <= MAX_LINE_BYTES, "审计行 {} 字节", line.len());
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!(v["tool"].as_str().unwrap().ends_with("…(原长 5000)"));
+        assert!(v["method"].as_str().unwrap().ends_with("…(原长 100000)"));
+        assert!(v["args"].as_str().unwrap().starts_with("…(原长 "));
+        // 全是要转义的控制字符时也不超
+        let mut r = rec(
+            &Local::now().to_rfc3339(),
+            "192.0.2.1",
+            "",
+            &"\u{1}".repeat(300),
+        );
+        r.method = "\u{2}".repeat(300);
+        r.result = "\u{3}".repeat(300);
+        let b = serde_json::to_vec(&r.bounded()).unwrap();
+        assert!(b.len() <= MAX_LINE_BYTES, "{}", b.len());
+    }
+
+    #[test]
+    fn recent_bounded_and_skips_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Audit::new(dir.path(), 30);
+        let today = Local::now().date_naive();
+        let mut text = String::new();
+        // 旧版本写的超长行跳过
+        text.push_str(&format!(
+            "{{\"ip\":\"{}\"}}\n",
+            "x".repeat(MAX_READ_LINE_BYTES + 10)
+        ));
+        for i in 0..2000 {
+            text.push_str(&format!("{{\"ip\":\"192.0.2.1\",\"tool\":\"t{i}\"}}\n"));
+        }
+        std::fs::write(a.file_for(today), text).unwrap();
+        let got = a.recent(&AuditFilter::default(), 10);
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[0]["tool"], json!("t1999"));
+        assert_eq!(got[9]["tool"], json!("t1990"));
+        let all = a.recent(&AuditFilter::default(), 5000);
+        assert_eq!(all.len(), 2000);
+        // 从中间开始读时丢掉不完整的第一行
+        let (v, read) =
+            tail_matching(&a.file_for(today), &AuditFilter::default(), 5000, 1000).unwrap();
+        assert_eq!(read, 1000);
+        assert!(!v.is_empty() && v.len() < 40);
+        assert_eq!(v[0]["tool"], json!("t1999"));
+    }
+
+    #[test]
+    fn read_tail_starts_at_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.jsonl");
+        std::fs::write(&p, b"aaaa\nbbbb\ncccc\n").unwrap();
+        assert_eq!(
+            read_tail(&p, 100).unwrap(),
+            (b"aaaa\nbbbb\ncccc\n".to_vec(), 15)
+        );
+        assert_eq!(read_tail(&p, 7).unwrap(), (b"cccc\n".to_vec(), 15));
+        assert_eq!(read_tail(&p, 10).unwrap(), (b"cccc\n".to_vec(), 15));
+        assert_eq!(read_tail(&p, 11).unwrap(), (b"bbbb\ncccc\n".to_vec(), 15));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let a = Audit::new(dir.path().join("audit"), 30);
+        assert!(a.write(&rec(&Local::now().to_rfc3339(), "192.0.2.1", "", "")));
+        let m = std::fs::metadata(a.file_for(Local::now().date_naive()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(m & 0o777, 0o600);
     }
 
     #[test]

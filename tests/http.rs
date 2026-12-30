@@ -482,7 +482,11 @@ async fn allowlist_applies_to_mcp_only() {
         assert_eq!(s.api("GET", "/state", None).await.status, 200);
     }
     let r = s
-        .api("PUT", "/allowlist", Some(json!({"lines": ["192.0.2.0/33"]})))
+        .api(
+            "PUT",
+            "/allowlist",
+            Some(json!({"lines": ["192.0.2.0/33"]})),
+        )
         .await;
     assert_eq!(r.status, 422);
     assert_eq!(r.json()["error"], "invalid_cidr");
@@ -1064,4 +1068,95 @@ async fn shutdown_disconnects_and_removes_runtime() {
     assert!(!paths.runtime().exists());
     // 端口已关闭
     assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err());
+}
+
+/// 原样发一个 POST /mcp（body 不是 JSON 也行）。
+async fn raw_mcp(s: &Srv, token: Option<&str>, body: String) -> Resp {
+    let mut h = vec![("content-type", "application/json".to_string())];
+    if let Some(t) = token {
+        h.push(("authorization", format!("Bearer {t}")));
+    }
+    http("POST", s.url("/mcp"), h, Some(body)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_lines_are_bounded() {
+    use loki_cua::audit::MAX_LINE_BYTES;
+    let s = start(Opts::default()).await;
+    // ① 不带令牌：几十万个短字符串的 args
+    let many = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"list": vec!["ab"; 300_000]}}});
+    let r = s.mcp_with(None, many).await;
+    assert_eq!(r.status, 401);
+    // ② 不带令牌：超长 params.name
+    let long_name = "n".repeat(1_500_000);
+    let r = s
+        .mcp_with(
+            None,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": long_name}}),
+        )
+        .await;
+    assert_eq!(r.status, 401);
+    // ③ 令牌不对：超长 method
+    let r = s
+        .mcp_with(
+            Some("wrong"),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "m".repeat(1_000_000)}),
+        )
+        .await;
+    assert_eq!(r.status, 401);
+    // ④ 已认证但参数很大：args 整段换成 …(原长 N)
+    let r = s.call("echo", json!({"items": vec!["ab"; 100_000]})).await;
+    assert_eq!(r.status, 200);
+    // ⑤ 已认证但解析不了
+    let r = raw_mcp(
+        &s,
+        Some(&s.token.clone()),
+        format!("{{{}", "x".repeat(500_000)),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    // ⑥ 超过请求体上限：413，记 payload_too_large
+    let r = raw_mcp(&s, None, "x".repeat(loki_cua::mcp::MAX_BODY_BYTES + 1024)).await;
+    assert_eq!(r.status, 413);
+    assert_eq!(r.json()["error"], "payload_too_large");
+
+    let f = s.st.audit.file_for(chrono::Local::now().date_naive());
+    let text = std::fs::read_to_string(f).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6);
+    for l in &lines {
+        assert!(l.len() <= MAX_LINE_BYTES, "审计行 {} 字节超过上限", l.len());
+    }
+    let a = s.audit();
+    assert_eq!(a[0]["result"], "token_missing");
+    assert_eq!(a[0]["tool"], "echo");
+    let args0 = a[0]["args"].as_str().unwrap();
+    assert!(
+        args0.starts_with("<未认证，参数 ") && args0.ends_with(" 字节未记录>"),
+        "{args0}"
+    );
+    assert!(!text.contains("\"ab\""));
+    let tool1 = a[1]["tool"].as_str().unwrap();
+    assert_eq!(tool1, format!("{}…(原长 1500000)", "n".repeat(200)));
+    assert_eq!(a[2]["result"], "token_invalid");
+    assert!(a[2]["method"]
+        .as_str()
+        .unwrap()
+        .ends_with("…(原长 1000000)"));
+    assert_eq!(a[3]["result"], "ok");
+    assert_eq!(a[3]["token"], "默认");
+    assert!(a[3]["args"].as_str().unwrap().starts_with("…(原长 "));
+    assert_eq!(a[4]["result"], "parse_error");
+    assert!(a[4]["args"]
+        .as_str()
+        .unwrap()
+        .starts_with("<无法解析，参数 "));
+    assert_eq!(a[5]["result"], "payload_too_large");
+    assert_eq!(a[5]["token"], "");
+    // 设置页能正常列出
+    let list = s.api("GET", "/audit", None).await;
+    assert_eq!(list.status, 200);
+    assert_eq!(list.json()["items"].as_array().unwrap().len(), 6);
+    s.stop().await;
 }

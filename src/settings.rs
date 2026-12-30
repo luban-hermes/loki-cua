@@ -426,9 +426,14 @@ async fn audit_list(State(st): State<Arc<AppState>>, Query(f): Query<AuditFilter
 async fn audit_export(State(st): State<Arc<AppState>>) -> Response {
     let today = chrono::Local::now().date_naive();
     let path = st.audit.file_for(today);
-    let body = tokio::fs::read(&path).await.unwrap_or_default();
+    let (body, size) =
+        tokio::task::spawn_blocking(move || crate::audit::read_tail(&path, EXPORT_MAX_BYTES))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
     let fname = format!("loki-cua-audit-{}.jsonl", today.format("%Y-%m-%d"));
-    (
+    let mut resp = (
         [
             (
                 "content-type",
@@ -441,8 +446,18 @@ async fn audit_export(State(st): State<Arc<AppState>>) -> Response {
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if size > EXPORT_MAX_BYTES {
+        // 文件太大时只导出最后一段；完整文件在数据目录 audit/ 下
+        if let Ok(v) = format!("{size}").parse() {
+            resp.headers_mut().insert("x-loki-cua-truncated-from", v);
+        }
+    }
+    resp
 }
+
+/// 导出今天审计的上限（字节），超出只导出最后这么多（从完整的一行开始）。
+pub const EXPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 async fn driver_retry(State(st): State<Arc<AppState>>) -> Response {
     if st.driver.retry() {
@@ -482,7 +497,11 @@ mod tests {
             Err("forbidden_non_loopback")
         );
         assert_eq!(
-            check_local("::ffff:192.0.2.5".parse().unwrap(), &HeaderMap::new(), false),
+            check_local(
+                "::ffff:192.0.2.5".parse().unwrap(),
+                &HeaderMap::new(),
+                false
+            ),
             Err("forbidden_non_loopback")
         );
     }
